@@ -32,12 +32,14 @@ import java.util.function.LongSupplier;
  * writes as another one they are dropped, never sent as the other collector's. They are lost too
  * when the profile stops.
  * <p>
- * Nothing here touches the writes, the profile status or the health. It only reads counters, on
- * its own thread, so a Factry that is slow to take statistics holds up nothing else.
+ * Nothing here changes the writes, the profile status or the health. It only reads counters, on
+ * its own thread, so a Factry that is slow to take statistics holds up no scheduled task. Like every
+ * call, a statistics call holds the client's channel read lock until Factry answers, so a settings
+ * save that comes meanwhile waits for it, up to the client's grace period.
  * <p>
  * Factry stores every field of a row, a field left unset as 0. So the row has what Java reads the
  * way Factry's collectors report it: free and total space of the data directory's drive, and the
- * host's CPU usage. The memory fields and system uptime stay unset: Java has no reading for them
+ * recent CPU usage. The memory fields and system uptime stay unset: Java has no reading for them
  * that means the same on every system.
  */
 final class CollectorStatistics {
@@ -45,7 +47,7 @@ final class CollectorStatistics {
 
     /** The rows kept while Factry does not take them, a day's worth at one a minute. Then the oldest go. */
     static final int MAX_ROWS = 1440;
-    /** A run stops sending after this long, and goes on at the next one. */
+    /** A run starts no new call after this long, and goes on at the next one. */
     static final long RUN_BUDGET_MS = 5_000;
 
     private final HistorianMetrics metrics;
@@ -89,9 +91,10 @@ final class CollectorStatistics {
     }
 
     /**
-     * The host's CPU usage in percent. The JDK measures it since the previous call by anyone in
-     * the JVM, so two profiles each asking for their own row would get the load since the other's
-     * call, a moment ago. One reading is shared instead and kept for half an interval. Under a
+     * Recent CPU usage in percent. The JDK measures it since the previous call by anyone in the
+     * JVM, so two profiles each asking for their own row would get the load since the other's
+     * call, a moment ago. One reading is shared instead and kept for half an interval. Another
+     * reader in the gateway resets the JDK's baseline too, so a reading can cover less. Under a
      * container CPU limit the JDK reports the container's usage of that limit, not the host's.
      */
     static final class HostCpu {
@@ -146,7 +149,7 @@ final class CollectorStatistics {
 
     /**
      * Adds the row of the interval that ends now and sends the rows Factry has not taken yet,
-     * oldest first, until one fails or the run has taken {@link #RUN_BUDGET_MS}.
+     * oldest first. It starts no new call once one failed or the run has taken {@link #RUN_BUDGET_MS}.
      *
      * @param engine  the profile's store and forward engine, for the backlog
      * @param dataDir the gateway's data directory, where store and forward keeps its disk cache
