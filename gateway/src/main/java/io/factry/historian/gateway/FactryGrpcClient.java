@@ -425,13 +425,24 @@ public class FactryGrpcClient {
         }
     }
 
-    public void createStatistics(io.factry.historian.proto.Statistics statistics) {
+    /**
+     * Sends a statistics row made for {@code collector}, if this client still writes as that
+     * collector. A settings save can point the client at another one at any moment; the check
+     * holds the lock a reconfigure takes, so a row never goes out under another collector's name.
+     *
+     * @return false, and nothing sent, when the client writes as another collector now
+     */
+    public boolean createStatistics(String collector, io.factry.historian.proto.Statistics statistics) {
         logger.debug("Sending CreateStatistics");
         channelLock.readLock().lock();
         try {
+            if (!collector.equals(collectorUUID)) {
+                return false;
+            }
             blockingStub
                     .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
                     .createStatistics(statistics);
+            return true;
         } finally {
             channelLock.readLock().unlock();
         }

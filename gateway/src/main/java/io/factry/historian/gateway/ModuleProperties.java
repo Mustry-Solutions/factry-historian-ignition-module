@@ -80,9 +80,20 @@ public final class ModuleProperties {
         return getLong("status.cache.ms", 30_000);
     }
 
-    /** How often the module reports its collector statistics to Factry; Factry's own collectors do every minute. */
+    /**
+     * How often the module reports its collector statistics to Factry, in seconds; 0 for never.
+     * Factry's own collectors report every minute.
+     */
     public static long getStatisticsIntervalSeconds() {
-        return Math.max(1, getLong("statistics.interval.seconds", 60));
+        return statisticsIntervalSeconds(getLong("statistics.interval.seconds", 60));
+    }
+
+    /** A row every few seconds only fills Factry's internal database. */
+    static final long MIN_STATISTICS_INTERVAL_SECONDS = 10;
+
+    /** 0 or less switches reporting off; a shorter interval than the minimum becomes the minimum. */
+    static long statisticsIntervalSeconds(long configured) {
+        return configured <= 0 ? 0 : Math.max(MIN_STATISTICS_INTERVAL_SECONDS, configured);
     }
 
     /** How often the cache asks Factry for this collector's changed measurements. */

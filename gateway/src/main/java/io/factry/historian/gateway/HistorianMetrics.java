@@ -19,7 +19,8 @@ public class HistorianMetrics {
     private final AtomicLong pausedDroppedPointCount = new AtomicLong();
     /**
      * Points in the CreatePoints calls Factry answered OK, by the status they were sent with: Good,
-     * or another one. Counted per call, so a flush that fails halfway still counts what Factry took.
+     * or another one. Counted per call, so a flush that fails halfway still counts what Factry took,
+     * and counts it again when store and forward sends the whole flush once more.
      */
     private final AtomicLong sentGoodPointCount = new AtomicLong();
     private final AtomicLong sentNotGoodPointCount = new AtomicLong();

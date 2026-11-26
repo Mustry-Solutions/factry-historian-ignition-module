@@ -89,7 +89,12 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
     private final WriteHealth writeHealth;
     private static final long STATUS_CHECK_MS = ModuleProperties.getStatusCacheMs();
     private final CollectorStatistics statistics;
-    /** For tests. */
+    /**
+     * Statistics go out on a thread of their own: catching up after an outage, or a Factry that is
+     * slow to take them, must not hold up the connection check and the other scheduled tasks.
+     */
+    private ScheduledExecutorService statisticsExecutor;
+    /** 0 for no reporting. Not final for tests. */
     long statisticsIntervalMs = ModuleProperties.getStatisticsIntervalSeconds() * 1000;
 
     public FactryHistoryProvider(GatewayContext context, String historianName, FactryHistorianSettings settings) {
@@ -216,8 +221,15 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
                 this::sendHealthUpdate, 0, 30, TimeUnit.SECONDS);
 
         // What Factry's own collectors report too: points sent, the backlog, uptime
-        scheduledExecutor.scheduleWithFixedDelay(
-                this::reportStatistics, statisticsIntervalMs, statisticsIntervalMs, TimeUnit.MILLISECONDS);
+        if (statisticsIntervalMs > 0) {
+            statisticsExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "factry-historian-statistics");
+                t.setDaemon(true);
+                return t;
+            });
+            statisticsExecutor.scheduleWithFixedDelay(
+                    this::reportStatistics, statisticsIntervalMs, statisticsIntervalMs, TimeUnit.MILLISECONDS);
+        }
 
         // Check the connection and pause or resume the S&F sink on a schedule. getStatus() is
         // only called when someone opens the gateway UI, so it cannot be what resumes forwarding.
@@ -237,6 +249,12 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
         logger.info("Factry Historian - Shutting Down");
         logger.debug("Name: {}", historianName);
 
+        // First, so the call that shutdownNow() cuts off is not logged as a refusal by Factry.
+        statistics.shutdown();
+        if (statisticsExecutor != null) {
+            statisticsExecutor.shutdownNow();
+            statisticsExecutor = null;
+        }
         if (scheduledExecutor != null) {
             scheduledExecutor.shutdownNow();
             // A check inside connect() could otherwise build a channel after the client's shutdown.
@@ -444,9 +462,6 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
         // Judge and log refusals of writes afresh; before the refresh, which can throw.
         storageEngine.clearRefusals();
         writeHealth.clearWrites();
-        if (previous == null || !previous.collectorUUID().equals(next.collectorUUID())) {
-            statistics.startOver();
-        }
 
         // Update settings references in the engines
         queryEngine.updateSettings(newSettings);
@@ -834,7 +849,7 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
                     context.getStoreAndForwardManager().getEngineInformation(sfEngineName, false),
                     context.getSystemManager().getDataDir());
         } catch (Exception e) {
-            // An exception would cancel the scheduled task.
+            // An exception would cancel the scheduled task. No row this time; its counts go in the next one.
             logger.debug("Could not report the collector statistics", e);
         }
     }

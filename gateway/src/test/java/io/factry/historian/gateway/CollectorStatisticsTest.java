@@ -33,7 +33,14 @@ import io.factry.historian.proto.Measurements;
 import io.factry.historian.proto.Points;
 import io.factry.historian.proto.RegisterCollectorSchema;
 import io.factry.historian.proto.Statistics;
+import io.grpc.Context;
+import io.grpc.Contexts;
+import io.grpc.Metadata;
 import io.grpc.Server;
+import io.grpc.ServerCall;
+import io.grpc.ServerCallHandler;
+import io.grpc.ServerInterceptor;
+import io.grpc.ServerInterceptors;
 import io.grpc.Status;
 import io.grpc.netty.shaded.io.grpc.netty.NettyServerBuilder;
 import io.grpc.stub.StreamObserver;
@@ -77,12 +84,20 @@ class CollectorStatisticsTest {
     private final AtomicLong now = new AtomicLong(START);
     private final HistorianMetrics metrics = new HistorianMetrics();
     private final WriteHealth health = new WriteHealth("factry-s", now::get);
-    private final CollectorStatistics statistics = new CollectorStatistics("factry-s", metrics, now::get);
+    /** What the JDK would say the CPU load was since it was last asked, from 0 to 1. */
+    private volatile double cpuLoad = 0.25;
+    private final CollectorStatistics.HostCpu cpu = new CollectorStatistics.HostCpu(() -> cpuLoad, now::get, 30_000);
+    private final CollectorStatistics statistics = new CollectorStatistics("factry-s", metrics, now::get, cpu);
     private FactryStorageEngine engine;
     private FactryHistoryProvider provider;
 
-    /** The rows Factry took, in order. */
+    /** The rows Factry took, in order, and the collector header each one came with. */
     private final List<Statistics> rows = new CopyOnWriteArrayList<>();
+    private final List<String> rowCollectors = new CopyOnWriteArrayList<>();
+    /** How long Factry takes to answer a CreateStatistics it takes. */
+    private volatile long statisticsDelayMs;
+    /** Runs inside every CreateStatistics call, before the answer. */
+    private volatile Runnable onStatistics = () -> { };
     /** How Factry answers CreateStatistics. */
     private volatile Status statisticsStatus = Status.OK;
     private volatile boolean statisticsHang;
@@ -91,7 +106,18 @@ class CollectorStatisticsTest {
     /** CreatePoints calls from this one on (counted from 1) are refused; 0 for none. */
     private volatile int refuseCreatePointsFrom;
     private final AtomicInteger createPointsCalls = new AtomicInteger();
+    /** A CreatePoints message over this size is refused as too large, as Factry does at its limit. */
+    private volatile int maxPointsMessageBytes = Integer.MAX_VALUE;
+    /** Tags Factry has no measurement for and cannot create one for. */
+    private final java.util.Set<String> unknownTags = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final List<String> healthSent = new CopyOnWriteArrayList<>();
+    /** Whether the gateway fails to say what the profile's store and forward engine holds. */
+    private volatile boolean engineInformationFails;
+    /** The threads that asked for the backlog, and how often. */
+    private final java.util.Set<String> backlogReadBy = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final AtomicInteger backlogReads = new AtomicInteger();
+
+    private static final Context.Key<String> COLLECTOR_HEADER = Context.key("collectoruuid");
 
     private class Factry extends HistorianGrpc.HistorianImplBase {
         @Override
@@ -117,7 +143,7 @@ class CollectorStatisticsTest {
         public void getMeasurementsByFilter(GetMeasurementsByFilterRequest request,
                                             StreamObserver<Measurements> observer) {
             Measurements.Builder found = Measurements.newBuilder();
-            if (request.hasKeyword()) {
+            if (request.hasKeyword() && unknownTags.stream().noneMatch(request.getKeyword()::endsWith)) {
                 found.addMeasurements(Measurement.newBuilder().setUuid("uuid-" + request.getKeyword())
                         .setName(request.getKeyword()).setStatus("Active")).setTotal(1);
             }
@@ -135,7 +161,10 @@ class CollectorStatisticsTest {
         @Override
         public void createPoints(Points request, StreamObserver<CreatePointsReply> observer) {
             int call = createPointsCalls.incrementAndGet();
-            if (!createPointsStatus.isOk()) {
+            if (request.getSerializedSize() > maxPointsMessageBytes) {
+                observer.onError(Status.RESOURCE_EXHAUSTED.withDescription("grpc: received message after"
+                        + " decompression larger than max " + maxPointsMessageBytes).asRuntimeException());
+            } else if (!createPointsStatus.isOk()) {
                 observer.onError(createPointsStatus.asRuntimeException());
             } else if (refuseCreatePointsFrom > 0 && call >= refuseCreatePointsFrom) {
                 observer.onError(Status.INTERNAL.withDescription("influxdb: connection refused").asRuntimeException());
@@ -155,6 +184,15 @@ class CollectorStatisticsTest {
                 observer.onError(statisticsStatus.asRuntimeException());
                 return;
             }
+            onStatistics.run();
+            if (statisticsDelayMs > 0) {
+                try {
+                    Thread.sleep(statisticsDelayMs);
+                } catch (InterruptedException e) {
+                    Thread.currentThread().interrupt();
+                }
+            }
+            rowCollectors.add(String.valueOf(COLLECTOR_HEADER.get()));
             rows.add(request);
             observer.onNext(CreateStatisticsReply.getDefaultInstance());
             observer.onCompleted();
@@ -169,7 +207,7 @@ class CollectorStatisticsTest {
     void start() throws Exception {
         server = NettyServerBuilder.forAddress(new InetSocketAddress(InetAddress.getLoopbackAddress(), 0))
                 .maxInboundMessageSize(Integer.MAX_VALUE)
-                .addService(new Factry()).build().start();
+                .addService(ServerInterceptors.intercept(new Factry(), collectorHeader())).build().start();
         client = new FactryGrpcClient(InetAddress.getLoopbackAddress().getHostAddress(), server.getPort(),
                 "collector-uuid", "token", false, false, null);
         engine = new FactryStorageEngine(gatewayContext(), "factry-s", new FactryHistorianSettings(), client,
@@ -185,6 +223,19 @@ class CollectorStatisticsTest {
         }
         client.shutdown();
         server.shutdownNow().awaitTermination(5, TimeUnit.SECONDS);
+    }
+
+    /** Hands the collector header of each call to the fake. */
+    private static ServerInterceptor collectorHeader() {
+        Metadata.Key<String> key = Metadata.Key.of("collectoruuid", Metadata.ASCII_STRING_MARSHALLER);
+        return new ServerInterceptor() {
+            @Override
+            public <Q, A> ServerCall.Listener<Q> interceptCall(ServerCall<Q, A> call, Metadata headers,
+                                                               ServerCallHandler<Q, A> next) {
+                return Contexts.interceptCall(Context.current().withValue(COLLECTOR_HEADER, headers.get(key)),
+                        call, headers, next);
+            }
+        };
     }
 
     // --- what a row holds ---
@@ -223,26 +274,66 @@ class CollectorStatisticsTest {
 
     /**
      * Factry stores every field of a row, an unset one as 0 (seen on v8.2.3), and drops a row that
-     * holds a NaN. So the row has the host's real free disk space and CPU usage; what the module
-     * cannot measure the way Factry's collectors do stays 0.
+     * holds a NaN. So the row has what Java reads the way Factry's collectors report it: the data
+     * directory's drive and the CPU usage. The memory fields and system uptime stay unset.
      */
     @Test
-    void theRowHasTheHostsFreeDiskSpaceAndCpuUsage() throws Exception {
-        report(0, 0);
+    void theRowHasTheDriveOfTheDataDirectoryAndTheCpuUsage() throws Exception {
+        after(60);
         report(0, 0);
 
-        for (Statistics row : rows) {
-            long free = DATA_DIR.getUsableSpace();
-            assertTrue(row.getSystemFreeDiskSpace() > 0, "bytes free on the data directory's drive");
-            assertTrue(Math.abs(row.getSystemFreeDiskSpace() - free) < free / 10, "about what the drive has now");
-            double cpu = row.getSystemCPUUsage();
-            assertTrue(cpu >= 0 && cpu <= 100, "percent, never NaN: " + cpu);
-            assertEquals(0, row.getSystemMemoryUsage());
-            assertEquals(0, row.getSystemUptime());
-            assertEquals(0, row.getBufferDiskFlushes());
-            assertEquals(0, row.getBufferErrorFiles());
-            assertFalse(row.hasOther());
+        Statistics row = rows.get(0);
+        long free = DATA_DIR.getUsableSpace();
+        assertTrue(row.getSystemFreeDiskSpace() > 0, "bytes free on the data directory's drive");
+        assertTrue(Math.abs(row.getSystemFreeDiskSpace() - free) < free / 10, "about what the drive has now");
+        assertEquals(DATA_DIR.getTotalSpace(), row.getSystemTotalDiskSpace(), "never 0 next to real free space");
+        assertEquals(25.0, row.getSystemCPUUsage(), "percent");
+        assertEquals(0, row.getSystemMemoryUsage());
+        assertEquals(0, row.getSystemMemoryFree(), "free without total, or the other way, would read as full or empty");
+        assertEquals(0, row.getSystemMemoryTotal());
+        assertEquals(0, row.getSystemUptime());
+        assertEquals(0, row.getBufferDiskFlushes());
+        assertEquals(0, row.getBufferErrorFiles());
+        assertFalse(row.hasOther());
+    }
+
+    /** The JDK answers -1 or NaN when it cannot tell. Factry drops a row with a NaN, so the row says 0. */
+    @ParameterizedTest
+    @ValueSource(doubles = {-1.0, Double.NaN})
+    void aCpuReadingTheJvmCannotGiveIsSentAsZero(double unknown) throws Exception {
+        cpuLoad = unknown;
+        after(60);
+        report(0, 0);
+
+        assertEquals(1, rows.size());
+        assertEquals(0.0, rows.get(0).getSystemCPUUsage());
+    }
+
+    /**
+     * The JDK measures the CPU load since the previous call by anyone in the JVM, and its first
+     * answer is 0. Two profiles that each asked for their own row would get the load since the
+     * other's call. They share one reading, taken once per interval.
+     */
+    @Test
+    void twoProfilesReportTheSameCpuReading() throws Exception {
+        long[] askedAt = {Long.MIN_VALUE};
+        CollectorStatistics.HostCpu jdk = new CollectorStatistics.HostCpu(() -> {
+            // Like the JDK: nothing to tell the first time, or when asked again at once
+            double load = askedAt[0] == Long.MIN_VALUE || now.get() - askedAt[0] < 1000 ? 0.0 : 0.4;
+            askedAt[0] = now.get();
+            return load;
+        }, now::get, 30_000);
+        CollectorStatistics first = new CollectorStatistics("factry-1", new HistorianMetrics(), now::get, jdk);
+        CollectorStatistics second = new CollectorStatistics("factry-2", new HistorianMetrics(), now::get, jdk);
+
+        for (int minute = 0; minute < 2; minute++) {
+            after(60);
+            first.report(client, Optional.empty(), DATA_DIR);
+            second.report(client, Optional.empty(), DATA_DIR);
         }
+
+        assertEquals(List.of(40.0, 40.0, 40.0, 40.0), rows.stream().map(Statistics::getSystemCPUUsage).toList(),
+                "from the first row on, and the same for both");
     }
 
     // --- refused writes ---
@@ -269,9 +360,14 @@ class CollectorStatisticsTest {
         assertEquals(List.of(2L, 0L), rows.stream().map(Statistics::getBufferCurrentSize).toList());
     }
 
-    /** A flush sent in parts, of which Factry refuses the second: the first part is in Factry. */
+    /**
+     * A flush sent in parts, of which Factry refuses the second: the first part is in Factry, so it
+     * counts. Store and forward then sends the whole flush again, and Factry takes the first part
+     * a second time, so it counts a second time. Points sent is what went to Factry, not the
+     * number of points Factry holds.
+     */
     @Test
-    void aFlushRefusedHalfwayCountsThePartFactryTook() throws Exception {
+    void aFlushRefusedHalfwayCountsThePartFactryTookAndCountsItAgainWhenResent() throws Exception {
         String megabyte = "x".repeat(1024 * 1024);
         List<AtomicPoint<?>> points = new ArrayList<>();
         for (int i = 0; i < 6; i++) {
@@ -284,6 +380,66 @@ class CollectorStatisticsTest {
 
         assertEquals(2, createPointsCalls.get(), "two parts of at most 4 MiB, the second refused");
         assertEquals(3, rows.get(0).getCollectorPointsSent());
+
+        refuseCreatePointsFrom = 0;
+        assertEquals(StorageResult.Type.SUCCESS,
+                engine.storeAtomic(points).toCompletableFuture().get(30, TimeUnit.SECONDS).type());
+        report(0, 0);
+
+        assertEquals(6, rows.get(1).getCollectorPointsSent(), "the retry sends all six");
+        assertEquals(9, rows.stream().mapToLong(Statistics::getCollectorPointsSent).sum(),
+                "six points in Factry, nine sent: the first three went twice");
+    }
+
+    /**
+     * The same for a flush whose array is not ready yet: its other points are sent and stored, the
+     * flush is retried whole, and they are sent and counted again on every retry.
+     */
+    @Test
+    void theOtherPointsOfAFlushThatWaitsForAnArrayCountEveryTimeTheyAreSent() throws Exception {
+        for (int i = 0; i < 5; i++) {
+            assertTrue(flush(good(1), point("Arr[0]", 1.0, QualityCode.Good, 1)).error().isPresent(),
+                    "the array's last value cannot be read, so store and forward retries the flush");
+        }
+        report(2, 0);
+
+        assertEquals(5, rows.get(0).getCollectorPointsSent(), "one point in Factry, sent five times");
+    }
+
+    /** And for a flush with a tag whose measurement cannot be created yet. */
+    @Test
+    void theOtherPointsOfAFlushThatWaitsForANewMeasurementCountEveryTimeTheyAreSent() throws Exception {
+        unknownTags.add("NewTag");
+        for (int i = 0; i < 4; i++) {
+            assertTrue(flush(good(1), point("NewTag", 1.0, QualityCode.Good, 1)).error().isPresent());
+        }
+        report(2, 0);
+
+        assertEquals(4, rows.get(0).getCollectorPointsSent(), "one point in Factry, sent four times");
+    }
+
+    /** A point too large for Factry is stored as a Bad point without its value, and counts as one. */
+    @Test
+    void aPointStoredAsBadBecauseItIsTooLargeCountsAsBad() throws Exception {
+        maxPointsMessageBytes = 100 * 1024;
+
+        assertEquals(StorageResult.Type.SUCCESS,
+                flush(point("Text", "x".repeat(200 * 1024), QualityCode.Good, 1)).type());
+        report(0, 0);
+
+        assertEquals(1, rows.get(0).getCollectorPointsSent());
+        assertEquals(0, rows.get(0).getCollectorGoodPoints());
+        assertEquals(1, rows.get(0).getCollectorBadPoints());
+    }
+
+    /** Factry's own collector counts every status but Good as bad (seen: Bad and Uncertain). */
+    @Test
+    void anUncertainPointCountsAsBad() throws Exception {
+        flush(good(1), point("Flow", 2.0, QualityCode.Uncertain, 2));
+        report(0, 0);
+
+        assertEquals(1, rows.get(0).getCollectorGoodPoints());
+        assertEquals(1, rows.get(0).getCollectorBadPoints());
     }
 
     // --- Factry does not take the statistics ---
@@ -393,9 +549,9 @@ class CollectorStatisticsTest {
         assertTrue(rows.isEmpty());
     }
 
-    /** Factry never takes them: a day of rows is kept, then the oldest go. Catching up is spread over runs. */
+    /** Factry never takes them: the last 1440 rows are kept, a day at the default interval. The oldest go. */
     @Test
-    void keepsADayOfRowsAndCatchesUpInSteps() throws Exception {
+    void keepsTheLastRowsWhileFactryTakesNone() throws Exception {
         statisticsStatus = NO_INTERNAL_DATABASE;
         flush(good(1));
         for (int i = 0; i < CollectorStatistics.MAX_ROWS + 10; i++) {
@@ -406,35 +562,96 @@ class CollectorStatisticsTest {
         statisticsStatus = Status.OK;
         after(60);
         report(0, 0);
-        assertEquals(CollectorStatistics.MAX_ROWS_PER_RUN, rows.size(), "the scheduler has other work too");
-        for (int i = 0; i < CollectorStatistics.MAX_ROWS / CollectorStatistics.MAX_ROWS_PER_RUN; i++) {
-            report(0, 0);
-        }
 
+        assertEquals(CollectorStatistics.MAX_ROWS, rows.size());
         assertEquals(START + 12 * 60_000, Timestamps.toMillis(rows.get(0).getTimestamp()),
                 "the 11 oldest rows went: 10 over the limit, and one for the row made when Factry came back");
-        long last = Timestamps.toMillis(rows.get(rows.size() - 1).getTimestamp());
-        assertEquals(now.get(), last, "caught up");
+        assertEquals(now.get(), Timestamps.toMillis(rows.get(rows.size() - 1).getTimestamp()), "caught up");
         for (int i = 1; i < rows.size(); i++) {
             assertTrue(Timestamps.compare(rows.get(i - 1).getTimestamp(), rows.get(i).getTimestamp()) <= 0,
                     "in time order");
         }
     }
 
-    /** New settings for another collector: counts and rows of the old collector are not sent as the new one's. */
+    /**
+     * Catching up over a slow link: a run stops after its time budget and the next run goes on, so
+     * one run never sends for minutes. Here Factry takes a second per row.
+     */
     @Test
-    void anotherCollectorStartsOver() throws Exception {
+    void aRunStopsSendingAfterItsTimeBudget() throws Exception {
+        statisticsStatus = NO_INTERNAL_DATABASE;
+        for (int i = 0; i < 20; i++) {
+            after(60);
+            report(0, 0);
+        }
+        statisticsStatus = Status.OK;
+        onStatistics = () -> now.addAndGet(1000);
+
+        after(60);
+        report(0, 0);
+        assertEquals(CollectorStatistics.RUN_BUDGET_MS / 1000, rows.size(), "five seconds of sending");
+
+        after(60);
+        report(0, 0);
+        assertEquals(2 * CollectorStatistics.RUN_BUDGET_MS / 1000, rows.size(), "the next run goes on");
+        assertEquals(START + 60_000, Timestamps.toMillis(rows.get(0).getTimestamp()), "oldest first");
+    }
+
+    /**
+     * The client writes as another collector after a save: the rows that wait and the counts so far
+     * were the old collector's, so they are dropped, not sent as the new one's.
+     */
+    @Test
+    void rowsAndCountsOfAnotherCollectorAreDropped() throws Exception {
         statisticsStatus = NO_INTERNAL_DATABASE;
         flush(good(1), good(2));
+        after(60);
         report(0, 0);
         flush(good(3));
 
-        statistics.startOver();
+        client.reconfigure(InetAddress.getLoopbackAddress().getHostAddress(), server.getPort(),
+                "another-collector-uuid", "token", false, false, null);
         statisticsStatus = Status.OK;
+        after(60);
+        report(0, 0);
         flush(good(4));
+        after(60);
         report(0, 0);
 
-        assertEquals(List.of(1L), rows.stream().map(Statistics::getCollectorPointsSent).toList());
+        assertEquals(List.of(0L, 1L), rows.stream().map(Statistics::getCollectorPointsSent).toList());
+        assertEquals(List.of("another-collector-uuid", "another-collector-uuid"), rowCollectors);
+    }
+
+    /**
+     * While the token's secret cannot be read the client has no collector. That is not another
+     * collector: the rows wait, and go out once the same collector's token is read again.
+     */
+    @Test
+    void rowsWaitWhileTheTokenCannotBeReadAndAreKeptForTheSameCollector() throws Exception {
+        statisticsStatus = NO_INTERNAL_DATABASE;
+        flush(good(1), good(2));
+        after(60);
+        report(0, 0);
+        int calls = statisticsCalls.get();
+
+        // What the provider does while the secret is unreadable
+        client.reconfigure("collector-token-unread.invalid", 1, "", "", true, false, null);
+        List<ILoggingEvent> logged;
+        try (LogCapture log = new LogCapture(CollectorStatistics.class.getName(), Level.DEBUG)) {
+            after(60);
+            report(0, 0);
+            logged = log.events();
+        }
+        assertEquals(calls, statisticsCalls.get(), "nothing is sent without a collector");
+        assertTrue(logged.isEmpty(), "the profile status already says the token cannot be read: " + logged);
+
+        client.reconfigure(InetAddress.getLoopbackAddress().getHostAddress(), server.getPort(),
+                "collector-uuid", "token", false, false, null);
+        statisticsStatus = Status.OK;
+        after(60);
+        report(0, 0);
+
+        assertEquals(List.of(2L, 0L, 0L), rows.stream().map(Statistics::getCollectorPointsSent).toList());
     }
 
     // --- the profile ---
@@ -452,6 +669,8 @@ class CollectorStatisticsTest {
         provider.startup();
 
         own.storeAtomic(List.of(good(1), good(2), bad(3))).toCompletableFuture().get(30, TimeUnit.SECONDS);
+        // The row with the points, not just any three rows: rows also arrive while the write runs
+        waitFor(() -> rows.stream().mapToLong(Statistics::getCollectorPointsSent).sum() == 3);
         waitFor(() -> rows.size() >= 3);
 
         assertEquals(3, rows.stream().mapToLong(Statistics::getCollectorPointsSent).sum());
@@ -517,6 +736,163 @@ class CollectorStatisticsTest {
                 "the three points counted for the old collector are not reported as the new one's");
     }
 
+    /**
+     * A save with another collector's token while a run is sending the rows that wait: none of the
+     * old collector's rows may go out with the new collector's header, and the save does not wait
+     * for the run.
+     */
+    @Test
+    void aSaveDuringARunSendsNoRowAsTheOtherCollector() throws Exception {
+        statisticsStatus = NO_INTERNAL_DATABASE;
+        provider = new FactryHistoryProvider(profileContext(), "factry-s", settingsFor(server.getPort()));
+        provider.statisticsIntervalMs = 20;
+        provider.startup();
+        waitFor(() -> statisticsCalls.get() >= 30);
+        int waiting = statisticsCalls.get();
+
+        // Factry takes them now, slowly: the run that sends the rows that wait takes seconds
+        statisticsDelayMs = 100;
+        statisticsStatus = Status.OK;
+        waitFor(() -> rows.size() >= 3);
+        long savedAt = System.currentTimeMillis();
+        assertTrue(provider.handleSettingsChange(settingsFor(server.getPort(), "another-collector-uuid")));
+        int takenWhenSaved = rows.size();
+        statisticsDelayMs = 0;
+        waitFor(() -> rowCollectors.stream().filter("another-collector-uuid"::equals).count() >= 3);
+
+        assertTrue(takenWhenSaved < waiting, "the save waited for the run: " + takenWhenSaved + " of " + waiting);
+        for (int i = 0; i < rows.size(); i++) {
+            boolean madeBeforeTheSave = Timestamps.toMillis(rows.get(i).getTimestamp()) < savedAt;
+            assertFalse(madeBeforeTheSave && rowCollectors.get(i).equals("another-collector-uuid"),
+                    "row " + i + " of the old collector arrived as the new one's");
+        }
+    }
+
+    /** A profile that shuts down while a row is on its way must not log that Factry refused it. */
+    @Test
+    void aCallCutOffByShutdownIsNotLoggedAsARefusal() throws Exception {
+        List<ILoggingEvent> logged;
+        Thread.currentThread().interrupt(); // what shutdownNow() does to the reporting thread
+        try (LogCapture log = new LogCapture(CollectorStatistics.class.getName(), Level.DEBUG)) {
+            report(0, 0);
+            logged = log.events();
+        } finally {
+            Thread.interrupted();
+        }
+
+        assertTrue(logged.isEmpty(), logged.toString());
+    }
+
+    /** The same once the profile has said it stops, whatever the call fails with. */
+    @Test
+    void nothingIsLoggedOnceTheProfileStops() throws Exception {
+        statisticsStatus = Status.UNAVAILABLE;
+        statistics.shutdown();
+        List<ILoggingEvent> logged;
+        try (LogCapture log = new LogCapture(CollectorStatistics.class.getName(), Level.DEBUG)) {
+            report(0, 0);
+            logged = log.events();
+        }
+
+        assertTrue(logged.isEmpty(), logged.toString());
+    }
+
+    /** The profile itself: it shuts down while Factry sits on a row, and the log has no refusal for it. */
+    @Test
+    void theProfileShutsDownWhileARowIsOnItsWayWithoutLoggingARefusal() throws Exception {
+        statisticsHang = true;
+        provider = new FactryHistoryProvider(profileContext(), "factry-s", settingsFor(server.getPort()));
+        provider.statisticsIntervalMs = 20;
+        provider.startup();
+        waitFor(() -> statisticsCalls.get() >= 1);
+
+        List<ILoggingEvent> logged;
+        try (LogCapture log = new LogCapture(CollectorStatistics.class.getName(), Level.DEBUG)) {
+            provider.shutdown();
+            provider = null;
+            logged = log.events();
+        }
+
+        assertTrue(logged.stream().noneMatch(e -> e.getFormattedMessage().contains("CANCELLED")
+                || e.getFormattedMessage().contains("interrupted")), logged.toString());
+    }
+
+    /**
+     * Statistics have a thread of their own. On the profile's scheduler a Factry that sits on a
+     * row would hold up the connection check, which is what resumes store and forward.
+     */
+    @Test
+    void theProfileReportsOnItsOwnThread() throws Exception {
+        provider = new FactryHistoryProvider(profileContext(), "factry-s", settingsFor(server.getPort()));
+        provider.statisticsIntervalMs = 20;
+        provider.startup();
+        waitFor(() -> !rows.isEmpty());
+
+        assertEquals(java.util.Set.of("factry-historian-statistics"), backlogReadBy);
+    }
+
+    /** A gateway that cannot say what store and forward holds costs a row, not the reporting or the counts. */
+    @Test
+    void theProfileGoesOnReportingAfterTheBacklogCouldNotBeRead() throws Exception {
+        provider = new FactryHistoryProvider(profileContext(), "factry-s", settingsFor(server.getPort()));
+        StorageEngine own = provider.getStorageEngine().orElseThrow();
+        provider.statisticsIntervalMs = 20;
+        provider.startup();
+        waitFor(() -> !rows.isEmpty());
+
+        engineInformationFails = true;
+        int reads = backlogReads.get();
+        waitFor(() -> backlogReads.get() >= reads + 1);
+        own.storeAtomic(List.of(good(1), good(2))).toCompletableFuture().get(30, TimeUnit.SECONDS);
+        waitFor(() -> backlogReads.get() >= reads + 4);
+        assertEquals(0, rows.stream().mapToLong(Statistics::getCollectorPointsSent).sum(), "no row meanwhile");
+
+        engineInformationFails = false;
+        waitFor(() -> rows.stream().mapToLong(Statistics::getCollectorPointsSent).sum() == 2);
+    }
+
+    /** A renamed profile logs under its new name. */
+    @Test
+    void aRenamedProfileLogsUnderItsNewName() throws Exception {
+        provider = new FactryHistoryProvider(profileContext(), "factry-s", settingsFor(server.getPort()));
+        provider.statisticsIntervalMs = 20;
+        provider.startup();
+        waitFor(() -> !rows.isEmpty());
+
+        assertTrue(provider.handleNameChange("factry-t"));
+        try (LogCapture log = new LogCapture(CollectorStatistics.class.getName(), Level.WARN)) {
+            statisticsStatus = NO_INTERNAL_DATABASE;
+            waitFor(() -> !log.events().isEmpty());
+
+            assertTrue(log.events().get(0).getFormattedMessage().startsWith("Historian 'factry-t': Factry did not"),
+                    log.text());
+        }
+    }
+
+    /** statistics.interval.seconds=0: the profile starts, runs and reports nothing. */
+    @Test
+    void anIntervalOfZeroSwitchesReportingOff() throws Exception {
+        provider = new FactryHistoryProvider(profileContext(), "factry-s", settingsFor(server.getPort()));
+        provider.statisticsIntervalMs = 0;
+        provider.startup();
+        waitFor(() -> !healthSent.isEmpty()); // the scheduler runs
+
+        assertEquals(0, statisticsCalls.get());
+        assertEquals(0, backlogReads.get());
+        assertEquals(ProfileStatus.State.Good, provider.getStatus().getState());
+    }
+
+    /** What the property may hold: 0 or less is off, and a row every few seconds is not on offer. */
+    @Test
+    void theIntervalIsOffOrAtLeastTenSeconds() {
+        assertEquals(0, ModuleProperties.statisticsIntervalSeconds(0));
+        assertEquals(0, ModuleProperties.statisticsIntervalSeconds(-5));
+        assertEquals(10, ModuleProperties.statisticsIntervalSeconds(1));
+        assertEquals(10, ModuleProperties.statisticsIntervalSeconds(9));
+        assertEquals(30, ModuleProperties.statisticsIntervalSeconds(30));
+        assertEquals(60, ModuleProperties.getStatisticsIntervalSeconds(), "as bundled");
+    }
+
     /** Waits until Factry refused {@code n} more rows, so the points written before are in a row that waits. */
     private void waitForRefusedRows(int n) throws InterruptedException {
         int from = statisticsCalls.get();
@@ -577,13 +953,23 @@ class CollectorStatisticsTest {
     }
 
     /** A gateway whose store and forward engine for the profile holds 11 pending and 1 quarantined records. */
-    private static GatewayContext profileContext() {
+    private GatewayContext profileContext() {
         MetricRegistry registry = new MetricRegistry();
         List<Resource> engines = new ArrayList<>();
         StoreAndForwardManager storeAndForward = (StoreAndForwardManager) Proxy.newProxyInstance(
                 StoreAndForwardManager.class.getClassLoader(), new Class<?>[]{StoreAndForwardManager.class},
                 (proxy, method, args) -> switch (method.getName()) {
-                    case "getEngineInformation" -> Optional.of(engineInformation((String) args[0], 11, 1));
+                    case "getEngineInformation" -> {
+                        // With true the profile looks for its engine at startup; with false it reads the backlog
+                        if (Boolean.FALSE.equals(args[1])) {
+                            backlogReads.incrementAndGet();
+                            backlogReadBy.add(Thread.currentThread().getName());
+                            if (engineInformationFails) {
+                                throw new IllegalStateException("store and forward is not there");
+                            }
+                        }
+                        yield Optional.of(engineInformation((String) args[0], 11, 1));
+                    }
                     case "registerSink", "unregisterSink" -> null;
                     case "getQuarantineInterface" -> Optional.empty();
                     default -> throw new UnsupportedOperationException(method.getName());

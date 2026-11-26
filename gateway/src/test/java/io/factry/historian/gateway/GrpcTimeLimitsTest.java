@@ -250,7 +250,7 @@ class GrpcTimeLimitsTest {
                 () -> client.registerCollector(RegisterCollectorSchema.getDefaultInstance()),
                 () -> client.updateHealth(HealthUpdates.getDefaultInstance()),
                 () -> client.updateCollectorState(Struct.getDefaultInstance()),
-                () -> client.createStatistics(io.factry.historian.proto.Statistics.getDefaultInstance()));
+                () -> client.createStatistics("collector-uuid", io.factry.historian.proto.Statistics.getDefaultInstance()));
         for (Executable call : calls) {
             timed(Duration.ofSeconds(3), () -> assertDeadlineExceeded(call));
         }

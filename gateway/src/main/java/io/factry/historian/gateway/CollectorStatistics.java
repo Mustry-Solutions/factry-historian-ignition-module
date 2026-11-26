@@ -12,39 +12,52 @@ import java.lang.management.ManagementFactory;
 import java.util.ArrayDeque;
 import java.util.Deque;
 import java.util.Optional;
+import java.util.function.DoubleSupplier;
 import java.util.function.LongSupplier;
 
 /**
  * The collector statistics Factry keeps in its internal database (measurement "statistics"),
  * reported with CreateStatistics as Factry's own collectors do (checked against its OPC UA
  * collector 2.6.0 on Factry v8.2.3): one row a minute, holding that minute's counts, not running
- * totals. Points sent are the points Factry took; good and bad split them by status, Good against
- * every other one.
+ * totals.
+ * <p>
+ * Points sent are the points in the CreatePoints calls Factry answered OK; good and bad split
+ * them by status, Good against every other one. It is traffic, not the number of points Factry
+ * holds: when store and forward sends a flush again of which Factry already took a part, that
+ * part counts again.
  * <p>
  * A row Factry does not take (unreachable, no internal database, an older Factry) waits here and
  * is sent later with its own time, as Factry's collectors do, so the counts and the backlog during
- * an outage are not lost. Nothing here touches the writes, the profile status or the health: it
- * only reads counters.
+ * an outage are not lost. The waiting rows and the counts belong to one collector: once the client
+ * writes as another one they are dropped, never sent as the other collector's. They are lost too
+ * when the profile stops.
  * <p>
- * Factry stores every field of a row, a field left unset as 0. So the row has the gateway host's
- * free disk space and CPU usage, which Java reads the way Factry's collectors report them. Memory
- * usage and system uptime stay 0: Java has no reading for them that means the same on every
- * system.
+ * Nothing here touches the writes, the profile status or the health. It only reads counters, on
+ * its own thread, so a Factry that is slow to take statistics holds up nothing else.
+ * <p>
+ * Factry stores every field of a row, a field left unset as 0. So the row has what Java reads the
+ * way Factry's collectors report it: free and total space of the data directory's drive, and the
+ * host's CPU usage. The memory fields and system uptime stay unset: Java has no reading for them
+ * that means the same on every system.
  */
 final class CollectorStatistics {
     private static final Logger logger = LoggerFactory.getLogger(CollectorStatistics.class);
 
-    /** The rows kept while Factry does not take them: a day at one a minute. Then the oldest go. */
-    static final int MAX_ROWS = 24 * 60;
-    /** Rows sent per run, so catching up after an outage does not hold up the scheduler's other tasks. */
-    static final int MAX_ROWS_PER_RUN = 60;
+    /** The rows kept while Factry does not take them, a day's worth at one a minute. Then the oldest go. */
+    static final int MAX_ROWS = 1440;
+    /** A run stops sending after this long, and goes on at the next one. */
+    static final long RUN_BUDGET_MS = 5_000;
 
     private final HistorianMetrics metrics;
     private final LongSupplier clock;
+    private final HostCpu cpu;
     private final long startedAt;
     private volatile String prefix;
+    private volatile boolean stopped;
 
     private final Deque<Statistics> rows = new ArrayDeque<>();
+    /** The collector the waiting rows and the counts are for; null until the client has one. */
+    private String collector;
     /** The counters at the last row, to take each interval's share of them. */
     private long goodBefore;
     private long notGoodBefore;
@@ -52,24 +65,57 @@ final class CollectorStatistics {
     private boolean refused;
 
     CollectorStatistics(String historianName, HistorianMetrics metrics) {
-        this(historianName, metrics, System::currentTimeMillis);
+        this(historianName, metrics, System::currentTimeMillis, HostCpu.SHARED);
     }
 
-    CollectorStatistics(String historianName, HistorianMetrics metrics, LongSupplier clock) {
+    CollectorStatistics(String historianName, HistorianMetrics metrics, LongSupplier clock, HostCpu cpu) {
         rename(historianName);
         this.metrics = metrics;
         this.clock = clock;
+        this.cpu = cpu;
         this.startedAt = clock.getAsLong();
+        // The JDK's first reading is 0. Take it now, so the first row has a real one.
+        cpu.percent();
     }
 
-    /** The host's CPU usage in percent since the last call, as the gateway's own status page reads it. */
-    private static double cpuUsage() {
-        if (ManagementFactory.getOperatingSystemMXBean() instanceof com.sun.management.OperatingSystemMXBean os) {
-            double load = os.getCpuLoad();
-            // Negative or NaN when the JVM cannot tell. Factry drops a row that holds a NaN.
-            return load >= 0 ? load * 100 : 0;
+    /**
+     * The host's CPU usage in percent. The JDK measures it since the previous call by anyone in
+     * the JVM, so two profiles each asking for their own row would get the load since the other's
+     * call, a moment ago. One reading is shared instead and kept for half an interval. Under a
+     * container CPU limit the JDK reports the container's usage of that limit, not the host's.
+     */
+    static final class HostCpu {
+        static final HostCpu SHARED = new HostCpu(HostCpu::jvmLoad, System::currentTimeMillis,
+                ModuleProperties.getStatisticsIntervalSeconds() * 500);
+
+        private final DoubleSupplier load;
+        private final LongSupplier clock;
+        private final long keepMs;
+        private double percent;
+        private Long readAt;
+
+        /** @param load the load since its previous call, from 0 to 1 */
+        HostCpu(DoubleSupplier load, LongSupplier clock, long keepMs) {
+            this.load = load;
+            this.clock = clock;
+            this.keepMs = keepMs;
         }
-        return 0;
+
+        synchronized double percent() {
+            long now = clock.getAsLong();
+            if (readAt == null || now - readAt >= keepMs) {
+                double read = load.getAsDouble();
+                // Negative or NaN when the JVM cannot tell. Factry drops a row that holds a NaN.
+                percent = read >= 0 ? read * 100 : 0;
+                readAt = now;
+            }
+            return percent;
+        }
+
+        private static double jvmLoad() {
+            return ManagementFactory.getOperatingSystemMXBean() instanceof com.sun.management.OperatingSystemMXBean os
+                    ? os.getCpuLoad() : -1;
+        }
     }
 
     /** The profile was renamed; Ignition keeps this instance. */
@@ -77,22 +123,29 @@ final class CollectorStatistics {
         prefix = "Historian '" + historianName + "': ";
     }
 
-    /** New settings point at another collector: what was counted and kept belongs to the old one. */
-    synchronized void startOver() {
-        rows.clear();
-        goodBefore = metrics.getSentGoodPointCount();
-        notGoodBefore = metrics.getSentNotGoodPointCount();
+    /** The profile stops: a call it cuts off is not a refusal by Factry, so nothing is logged from here on. */
+    void shutdown() {
+        stopped = true;
     }
 
     /**
      * Adds the row of the interval that ends now and sends the rows Factry has not taken yet,
-     * oldest first.
+     * oldest first, until one fails or the run has taken {@link #RUN_BUDGET_MS}.
      *
      * @param engine  the profile's store and forward engine, for the backlog
      * @param dataDir the gateway's data directory, where store and forward keeps its disk cache
      */
     synchronized void report(FactryGrpcClient grpcClient, Optional<EngineInformation> engine, File dataDir) {
         long now = clock.getAsLong();
+        String current = grpcClient.getCollectorUUID();
+        boolean known = current != null && !current.isBlank();
+        if (known && !current.equals(collector)) {
+            if (collector != null) {
+                startOver();
+            }
+            collector = current;
+        }
+
         long good = metrics.getSentGoodPointCount();
         long notGood = metrics.getSentNotGoodPointCount();
         rows.add(Statistics.newBuilder()
@@ -104,33 +157,54 @@ final class CollectorStatistics {
                 // Quarantined records count too: the module moves them back to pending every 30 s.
                 .setBufferCurrentSize(engine.map(e -> (long) e.totalPending() + e.totalQuarantined()).orElse(0L))
                 .setSystemFreeDiskSpace(dataDir.getUsableSpace())
-                .setSystemCPUUsage(cpuUsage())
+                // Factry v8.2.3 does not store it for a collector. One that does must not show 0 next to the free space.
+                .setSystemTotalDiskSpace(dataDir.getTotalSpace())
+                .setSystemCPUUsage(cpu.percent())
                 .build());
         goodBefore = good;
         notGoodBefore = notGood;
         if (rows.size() > MAX_ROWS) {
             rows.remove();
         }
+        if (!known) {
+            // The token's secret cannot be read, so the client points nowhere. The rows wait.
+            return;
+        }
 
         try {
-            for (int sent = 0; sent < MAX_ROWS_PER_RUN && !rows.isEmpty(); sent++) {
-                grpcClient.createStatistics(rows.peek());
+            int sent = 0;
+            while (!rows.isEmpty() && !stopped && clock.getAsLong() - now < RUN_BUDGET_MS) {
+                if (!grpcClient.createStatistics(collector, rows.peek())) {
+                    // A save changed the collector during this run. The next run sorts it out.
+                    return;
+                }
                 rows.remove();
+                sent++;
             }
-            if (refused) {
+            if (refused && sent > 0) {
                 refused = false;
                 logger.info(prefix + "Factry takes the collector statistics again");
             }
         } catch (Exception e) {
+            if (stopped || Thread.currentThread().isInterrupted()) {
+                return;
+            }
             String line = prefix + "Factry did not take the collector statistics ("
                     + WriteHealth.describe(Status.fromThrowable(e)) + "). Collecting data is not affected.";
             if (refused) {
                 logger.debug(line);
             } else {
                 refused = true;
-                logger.warn(line + " The module keeps up to a day of them and sends them once Factry takes"
-                        + " them. Until then this is logged at debug level.");
+                logger.warn(line + " The module keeps the last " + MAX_ROWS + " rows and sends them once Factry"
+                        + " takes them. Until then this is logged at debug level.");
             }
         }
+    }
+
+    /** The client writes as another collector now: what waits and what was counted is the old one's. */
+    private void startOver() {
+        rows.clear();
+        goodBefore = metrics.getSentGoodPointCount();
+        notGoodBefore = metrics.getSentNotGoodPointCount();
     }
 }
