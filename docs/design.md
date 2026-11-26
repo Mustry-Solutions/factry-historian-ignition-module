@@ -283,8 +283,9 @@ Loads tuning values from `factry-historian.properties` (bundled in the .modl). T
 | `grpc.write.min.bytes.per.second` | 262144 | Link speed the `createPoints()` timeout allows for: the message's size divided by this is added to it, within the ceiling |
 | `grpc.write.gzip` | true | Send `createPoints()` gzip-compressed. If Factry has no gzip decompressor, the client resends the batch uncompressed and stops using gzip until the historian settings are saved |
 | `grpc.read.deadline.seconds` | 30 | Timeout on history queries, on each page of the measurement cache refresh, and on the asset and asset property fetches |
-| `grpc.call.deadline.seconds` | 10 | Timeout on the small calls: collectors, health, collector state |
+| `grpc.call.deadline.seconds` | 10 | Timeout on the small calls: collectors, health, collector state, statistics |
 | `grpc.shutdown.grace.seconds` | 3 | How long a settings save or shutdown waits for running calls before it cancels them |
+| `statistics.interval.seconds` | 60 | How often the module reports its collector statistics to Factry; Factry's own collectors report once a minute |
 | `status.cache.ms` | 30000 | How often the connection check runs; it pauses S&F while Factry is unreachable and resumes it when it is back |
 | `measurement.cache.refresh.seconds` | 30 | How often to ask Factry for this collector's changed measurements (new, Paused, Deleted) |
 | `measurement.cache.full.refresh.seconds` | 600 | How often to reload every measurement, collector and asset |
@@ -456,6 +457,7 @@ Extends `AbstractHistorian<FactryHistorianSettings>`. The orchestrator that ties
    - Create `TagHistoryStorageEngineBridge` (routes writes through S&F instead of direct)
 3. Start scheduled executor with recurring tasks:
    - Health update to Factry (every 30s): `Collecting`, or `Unstable` while the status says Factry does not store writes
+   - Collector statistics to Factry (every 60s, `CreateStatistics`), see section 7
    - Measurement cache sync (every 30s: this collector's changes; every 10 minutes: everything)
    - Quarantine retry (every 30s, S&F only)
    - Connection check (every 30s, `GetCollector`): pauses the S&F sink while Factry is unreachable, resumes it when it is back
@@ -488,10 +490,29 @@ Thread-safe counters using `AtomicLong`. Tracks:
 |--------|-------------|
 | Store ops / points / errors / elapsed ms | Write performance |
 | Discarded / paused-dropped points | Points not written because their measurement refuses them |
+| Sent points, Good / not Good | Points in the `CreatePoints` calls Factry answered OK, by the status they were sent with |
 | Raw query ops / rows / elapsed ms | Raw read performance |
 | Agg query ops / rows / elapsed ms | Aggregated read performance |
 
-`recordStore()`, `recordRawQuery()`, `recordAggregatedQuery()` and the others are called by the engines after each operation. No code reads the counters outside the tests: nothing logs them and they are not in the gateway's metric registry. Ignition already shows per profile what most of them count (storage and query throughput, success and failure, on the Historians page; the backlog and quarantine on the Store and Forward page).
+`recordStore()`, `recordRawQuery()`, `recordAggregatedQuery()` and the others are called by the engines after each operation. Only the sent-point counters are read, by `CollectorStatistics`; nothing logs the others and they are not in the gateway's metric registry. Ignition already shows per profile what most of them count (storage and query throughput, success and failure, on the Historians page; the backlog and quarantine on the Store and Forward page).
+
+### `CollectorStatistics.java`
+
+Reports the collector's statistics to Factry with `CreateStatistics`, the call Factry's own collectors use. Factry stores them in its internal database (`_internal_factry`, measurement `statistics`, tagged with the collector's UUID, name, type `ignition` and module version), next to those of its own collectors. One row a minute, like Factry's OPC UA collector (checked against 2.6.0 on Factry v8.2.3), with that minute's counts, not running totals:
+
+| Factry field | What the module sends |
+|--------------|-----------------------|
+| `points_sent` | Points in the `CreatePoints` calls Factry answered OK. A write Factry refuses is not counted: store and forward keeps it, and it counts when Factry takes the retry |
+| `good_points`, `bad_points` | The same points by the status they were sent with: Good, or any other (Bad, Uncertain). Together they are `points_sent` |
+| `buffer_current_size` | Records the profile's store and forward engine holds for Factry: pending plus quarantined (the module moves quarantined records back to pending every 30 s) |
+| `collector_uptime` | Seconds since the profile started |
+| `free_disk_space` | Free bytes on the drive of the gateway's data directory, where store and forward keeps its disk cache |
+| `cpu_usage` | CPU usage of the gateway's host in percent, since the previous row |
+| `memory_usage`, `system_uptime`, `buffer_disk_flushes`, `buffer_error_files` | Always 0: not measured. Factry stores every field of a row, also one the module leaves unset |
+
+Points the module drops before sending (measurement of another collector, not Active, or Paused) are in none of these.
+
+Reporting never touches collecting: it reads counters and does not change the profile status, the health or store and forward. When Factry does not take a row (unreachable, no internal database set up, a Factry without the call), the log says so once at WARN, then at debug level, and once at INFO when Factry takes them again. Rows wait in memory, at most a day of them (the oldest go first), and are sent later with their own time, oldest first and at most 60 per run. So an outage shows afterwards with its backlog and its counts. A gateway restart loses the rows that were waiting. Saving the profile with another collector's token drops them too: they belong to the old collector.
 
 ---
 
