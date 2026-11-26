@@ -50,6 +50,7 @@ final class CollectorStatistics {
 
     private final HistorianMetrics metrics;
     private final LongSupplier clock;
+    private final LongSupplier ticks;
     private final HostCpu cpu;
     private final long startedAt;
     private volatile String prefix;
@@ -64,16 +65,25 @@ final class CollectorStatistics {
     /** Whether Factry's refusal was logged; it is said once, and once more when it ends. */
     private boolean refused;
 
+    /** Milliseconds that only move forward, for spans of time. The wall clock can step back (NTP). */
+    static final LongSupplier MONOTONIC_MS = () -> System.nanoTime() / 1_000_000;
+
     CollectorStatistics(String historianName, HistorianMetrics metrics) {
-        this(historianName, metrics, System::currentTimeMillis, HostCpu.SHARED);
+        this(historianName, metrics, System::currentTimeMillis, MONOTONIC_MS, HostCpu.SHARED);
     }
 
-    CollectorStatistics(String historianName, HistorianMetrics metrics, LongSupplier clock, HostCpu cpu) {
+    /**
+     * @param clock the wall clock, for the row's time
+     * @param ticks a clock that only moves forward, for the uptime and the run's time budget
+     */
+    CollectorStatistics(String historianName, HistorianMetrics metrics, LongSupplier clock, LongSupplier ticks,
+                        HostCpu cpu) {
         rename(historianName);
         this.metrics = metrics;
         this.clock = clock;
+        this.ticks = ticks;
         this.cpu = cpu;
-        this.startedAt = clock.getAsLong();
+        this.startedAt = ticks.getAsLong();
         // The JDK's first reading is 0. Take it now, so the first row has a real one.
         cpu.percent();
     }
@@ -85,7 +95,7 @@ final class CollectorStatistics {
      * container CPU limit the JDK reports the container's usage of that limit, not the host's.
      */
     static final class HostCpu {
-        static final HostCpu SHARED = new HostCpu(HostCpu::jvmLoad, System::currentTimeMillis,
+        static final HostCpu SHARED = new HostCpu(HostCpu::jvmLoad, MONOTONIC_MS,
                 ModuleProperties.getStatisticsIntervalSeconds() * 500);
 
         private final DoubleSupplier load;
@@ -137,6 +147,7 @@ final class CollectorStatistics {
      */
     synchronized void report(FactryGrpcClient grpcClient, Optional<EngineInformation> engine, File dataDir) {
         long now = clock.getAsLong();
+        long runStart = ticks.getAsLong();
         String current = grpcClient.getCollectorUUID();
         boolean known = current != null && !current.isBlank();
         if (known && !current.equals(collector)) {
@@ -150,7 +161,7 @@ final class CollectorStatistics {
         long notGood = metrics.getSentNotGoodPointCount();
         rows.add(Statistics.newBuilder()
                 .setTimestamp(Timestamps.fromMillis(now))
-                .setCollectorUptime((now - startedAt) / 1000.0)
+                .setCollectorUptime((runStart - startedAt) / 1000.0)
                 .setCollectorPointsSent(good - goodBefore + notGood - notGoodBefore)
                 .setCollectorGoodPoints(good - goodBefore)
                 .setCollectorBadPoints(notGood - notGoodBefore)
@@ -173,7 +184,7 @@ final class CollectorStatistics {
 
         try {
             int sent = 0;
-            while (!rows.isEmpty() && !stopped && clock.getAsLong() - now < RUN_BUDGET_MS) {
+            while (!rows.isEmpty() && !stopped && ticks.getAsLong() - runStart < RUN_BUDGET_MS) {
                 if (!grpcClient.createStatistics(collector, rows.peek())) {
                     // A save changed the collector during this run. The next run sorts it out.
                     return;

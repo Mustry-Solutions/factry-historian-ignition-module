@@ -87,7 +87,7 @@ class CollectorStatisticsTest {
     /** What the JDK would say the CPU load was since it was last asked, from 0 to 1. */
     private volatile double cpuLoad = 0.25;
     private final CollectorStatistics.HostCpu cpu = new CollectorStatistics.HostCpu(() -> cpuLoad, now::get, 30_000);
-    private final CollectorStatistics statistics = new CollectorStatistics("factry-s", metrics, now::get, cpu);
+    private final CollectorStatistics statistics = new CollectorStatistics("factry-s", metrics, now::get, now::get, cpu);
     private FactryStorageEngine engine;
     private FactryHistoryProvider provider;
 
@@ -323,8 +323,8 @@ class CollectorStatisticsTest {
             askedAt[0] = now.get();
             return load;
         }, now::get, 30_000);
-        CollectorStatistics first = new CollectorStatistics("factry-1", new HistorianMetrics(), now::get, jdk);
-        CollectorStatistics second = new CollectorStatistics("factry-2", new HistorianMetrics(), now::get, jdk);
+        CollectorStatistics first = new CollectorStatistics("factry-1", new HistorianMetrics(), now::get, now::get, jdk);
+        CollectorStatistics second = new CollectorStatistics("factry-2", new HistorianMetrics(), now::get, now::get, jdk);
 
         for (int minute = 0; minute < 2; minute++) {
             after(60);
@@ -334,6 +334,52 @@ class CollectorStatisticsTest {
 
         assertEquals(List.of(40.0, 40.0, 40.0, 40.0), rows.stream().map(Statistics::getSystemCPUUsage).toList(),
                 "from the first row on, and the same for both");
+    }
+
+    /**
+     * The wall clock can step back, after an NTP correction for one. The uptime goes by a clock
+     * that only moves forward; only the row's time is the wall clock's.
+     */
+    @Test
+    void aWallClockThatStepsBackLeavesTheUptimeAlone() {
+        AtomicLong wall = new AtomicLong(START);
+        AtomicLong ticks = new AtomicLong(42);
+        CollectorStatistics stepping = new CollectorStatistics("factry-s", metrics, wall::get, ticks::get, cpu);
+        wall.addAndGet(60_000);
+        ticks.addAndGet(60_000);
+        stepping.report(client, Optional.empty(), DATA_DIR);
+        wall.addAndGet(-3_600_000);
+        ticks.addAndGet(60_000);
+        stepping.report(client, Optional.empty(), DATA_DIR);
+
+        assertEquals(List.of(60.0, 120.0), rows.stream().map(Statistics::getCollectorUptime).toList());
+        assertEquals(List.of(START + 60_000, START - 3_540_000),
+                rows.stream().map(r -> Timestamps.toMillis(r.getTimestamp())).toList(), "the wall clock's time");
+    }
+
+    /** The same for the run's time budget: a wall clock that steps back during a run does not stretch it. */
+    @Test
+    void aWallClockThatStepsBackDuringARunKeepsItsTimeBudget() {
+        AtomicLong wall = new AtomicLong(START);
+        AtomicLong ticks = new AtomicLong(42);
+        CollectorStatistics stepping = new CollectorStatistics("factry-s", metrics, wall::get, ticks::get, cpu);
+        statisticsStatus = NO_INTERNAL_DATABASE;
+        for (int i = 0; i < 20; i++) {
+            wall.addAndGet(60_000);
+            ticks.addAndGet(60_000);
+            stepping.report(client, Optional.empty(), DATA_DIR);
+        }
+        statisticsStatus = Status.OK;
+        // Factry takes a second per row, and meanwhile the wall clock steps back a minute each time
+        onStatistics = () -> {
+            wall.addAndGet(-60_000);
+            ticks.addAndGet(1000);
+        };
+        wall.addAndGet(60_000);
+        ticks.addAndGet(60_000);
+        stepping.report(client, Optional.empty(), DATA_DIR);
+
+        assertEquals(CollectorStatistics.RUN_BUDGET_MS / 1000, rows.size(), "five seconds of sending");
     }
 
     // --- refused writes ---
