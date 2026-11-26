@@ -285,7 +285,7 @@ Loads tuning values from `factry-historian.properties` (bundled in the .modl). T
 | `grpc.read.deadline.seconds` | 30 | Timeout on history queries, on each page of the measurement cache refresh, and on the asset and asset property fetches |
 | `grpc.call.deadline.seconds` | 10 | Timeout on the small calls: collectors, health, collector state, statistics |
 | `grpc.shutdown.grace.seconds` | 3 | How long a settings save or shutdown waits for running calls before it cancels them |
-| `statistics.interval.seconds` | 60 | How often the module reports its collector statistics to Factry; Factry's own collectors report once a minute |
+| `statistics.interval.seconds` | 60 | How often the module reports its collector statistics to Factry; Factry's own collectors report once a minute. 0 switches reporting off; 1 to 9 are taken as 10 |
 | `status.cache.ms` | 30000 | How often the connection check runs; it pauses S&F while Factry is unreachable and resumes it when it is back |
 | `measurement.cache.refresh.seconds` | 30 | How often to ask Factry for this collector's changed measurements (new, Paused, Deleted) |
 | `measurement.cache.full.refresh.seconds` | 600 | How often to reload every measurement, collector and asset |
@@ -457,10 +457,10 @@ Extends `AbstractHistorian<FactryHistorianSettings>`. The orchestrator that ties
    - Create `TagHistoryStorageEngineBridge` (routes writes through S&F instead of direct)
 3. Start scheduled executor with recurring tasks:
    - Health update to Factry (every 30s): `Collecting`, or `Unstable` while the status says Factry does not store writes
-   - Collector statistics to Factry (every 60s, `CreateStatistics`), see section 7
    - Measurement cache sync (every 30s: this collector's changes; every 10 minutes: everything)
    - Quarantine retry (every 30s, S&F only)
    - Connection check (every 30s, `GetCollector`): pauses the S&F sink while Factry is unreachable, resumes it when it is back
+4. Start a second executor, with one thread, for the collector statistics to Factry (every 60s, `CreateStatistics`), see section 7. Not started when `statistics.interval.seconds` is 0
 
 **`getStorageEngine()`** — returns S&F bridge if configured, otherwise the direct storage engine
 
@@ -507,12 +507,25 @@ Reports the collector's statistics to Factry with `CreateStatistics`, the call F
 | `buffer_current_size` | Records the profile's store and forward engine holds for Factry: pending plus quarantined (the module moves quarantined records back to pending every 30 s) |
 | `collector_uptime` | Seconds since the profile started |
 | `free_disk_space` | Free bytes on the drive of the gateway's data directory, where store and forward keeps its disk cache |
-| `cpu_usage` | CPU usage of the gateway's host in percent, since the previous row |
-| `memory_usage`, `system_uptime`, `buffer_disk_flushes`, `buffer_error_files` | Always 0: not measured. Factry stores every field of a row, also one the module leaves unset |
+| `total_disk_space` (proto `systemTotalDiskSpace`) | Size of that drive in bytes. Factry v8.2.3 does not store it for a collector's row; it is sent so that a Factry that does never shows 0 next to the free space |
+| `cpu_usage` | CPU usage in percent over the last interval, as the JDK reads it (`OperatingSystemMXBean.getCpuLoad()`): the host's, or under a container CPU limit the container's share of that limit. One reading per interval is shared by all profiles of the gateway, because the JDK measures since the previous call by anyone in the JVM |
+| `memory_usage`, `memory_free`, `memory_total`, `system_uptime`, `buffer_disk_flushes`, `buffer_error_files` | Not sent. Java's free memory on Linux leaves out the page cache, so it would read far too high, and total memory alone next to a free memory of 0 would read as full. Factry v8.2.3 stores `memory_usage`, `system_uptime` and the two buffer fields as 0 for an unset field, and does not store `memory_free` and `memory_total` for a collector's row |
+
+`points_sent` is traffic, not the number of points Factry holds. A point that is sent again counts again. That happens when store and forward retries a whole flush of which Factry already took a part: a flush sent in several calls of which a later one failed, or a flush with an array or a new tag that is not ready yet (its other points are sent on every retry, see `PointWriter`). The sum of `points_sent` equals the points Factry stored only over a time without such retries.
 
 Points the module drops before sending (measurement of another collector, not Active, or Paused) are in none of these.
 
-Reporting never touches collecting: it reads counters and does not change the profile status, the health or store and forward. When Factry does not take a row (unreachable, no internal database set up, a Factry without the call), the log says so once at WARN, then at debug level, and once at INFO when Factry takes them again. Rows wait in memory, at most a day of them (the oldest go first), and are sent later with their own time, oldest first and at most 60 per run. So an outage shows afterwards with its backlog and its counts. A gateway restart loses the rows that were waiting. Saving the profile with another collector's token drops them too: they belong to the old collector.
+Reporting never touches collecting. It runs on a thread of its own, `factry-historian-statistics`, not on the profile's scheduler, so a Factry that is slow to take statistics does not hold up the connection check or the quarantine retry. It reads counters and does not change the profile status, the health, store and forward or the client's connected flag. When Factry does not take a row (unreachable, no internal database set up, a Factry without the call), the log says so once at WARN, then at debug level, and once at INFO when Factry takes them again. On a Factry that will never have an internal database, `statistics.interval.seconds=0` switches the reporting off.
+
+Rows Factry did not take wait in memory, the last 1440 of them (a day at the default interval; the oldest go first), and are sent later with their own time, oldest first. A run sends until a row fails or 5 s have passed, and the next run goes on. So an outage shows afterwards with its backlog and its counts.
+
+What is lost:
+
+- When the profile stops, the rows that wait and the counts since the last row (up to an interval). A profile stops on a gateway restart, a module update, disable and enable, and a settings save that restarts it.
+- When a save gives the profile another collector's token, the rows that wait and the counts of the interval the save falls in. They were the old collector's. A row is only sent while the client still writes as the collector the row was made for; the check holds the lock a reconfigure takes.
+- When the gateway cannot say what store and forward holds, that run makes no row. Its counts are in the next row.
+
+While the token's secret cannot be read the rows wait. They are kept when the same collector's token is read again.
 
 ---
 
