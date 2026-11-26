@@ -336,6 +336,20 @@ class CollectorStatisticsTest {
                 "from the first row on, and the same for both");
     }
 
+    /** On a JVM without the jdk.management module the JDK has no CPU reading. The profile still starts and reports. */
+    @Test
+    void aJvmWithoutTheCpuReadingStillReports() throws Exception {
+        CollectorStatistics.HostCpu missing = new CollectorStatistics.HostCpu(() -> {
+            throw new NoClassDefFoundError("com/sun/management/OperatingSystemMXBean");
+        }, now::get, 30_000);
+        CollectorStatistics noCpu = new CollectorStatistics("factry-s", metrics, now::get, now::get, missing);
+        after(60);
+        noCpu.report(client, Optional.empty(), DATA_DIR);
+
+        assertEquals(1, rows.size());
+        assertEquals(0.0, rows.get(0).getSystemCPUUsage());
+    }
+
     /**
      * The wall clock can step back, after an NTP correction for one. The uptime goes by a clock
      * that only moves forward; only the row's time is the wall clock's.

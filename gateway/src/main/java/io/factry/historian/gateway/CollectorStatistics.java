@@ -114,7 +114,13 @@ final class CollectorStatistics {
         synchronized double percent() {
             long now = clock.getAsLong();
             if (readAt == null || now - readAt >= keepMs) {
-                double read = load.getAsDouble();
+                double read;
+                try {
+                    read = load.getAsDouble();
+                } catch (LinkageError | RuntimeException e) {
+                    // A JVM without the jdk.management module has no com.sun.management. The profile must still start.
+                    read = -1;
+                }
                 // Negative or NaN when the JVM cannot tell. Factry drops a row that holds a NaN.
                 percent = read >= 0 ? read * 100 : 0;
                 readAt = now;
