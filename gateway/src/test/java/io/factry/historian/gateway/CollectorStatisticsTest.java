@@ -950,7 +950,22 @@ class CollectorStatisticsTest {
         assertEquals(10, ModuleProperties.statisticsIntervalSeconds(1));
         assertEquals(10, ModuleProperties.statisticsIntervalSeconds(9));
         assertEquals(30, ModuleProperties.statisticsIntervalSeconds(30));
-        assertEquals(60, ModuleProperties.getStatisticsIntervalSeconds(), "as bundled");
+    }
+
+    /**
+     * The module ships factry-historian.properties from src/main/resources. Tests read a copy in
+     * src/test/resources without this key, so ModuleProperties gives the code default there.
+     * Both must be a minute, as Factry's own collectors report.
+     */
+    @Test
+    void aMinuteAsBundledAndAsTheCodeDefault() throws Exception {
+        java.util.Properties bundled = new java.util.Properties();
+        try (java.io.InputStream in = new java.io.FileInputStream("src/main/resources/factry-historian.properties")) {
+            bundled.load(in);
+        }
+
+        assertEquals("60", bundled.getProperty("statistics.interval.seconds"), "in the module's file");
+        assertEquals(60, ModuleProperties.getStatisticsIntervalSeconds(), "the code default");
     }
 
     /** Waits until Factry refused {@code n} more rows, so the points written before are in a row that waits. */
