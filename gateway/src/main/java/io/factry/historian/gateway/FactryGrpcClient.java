@@ -425,6 +425,18 @@ public class FactryGrpcClient {
         }
     }
 
+    public void createStatistics(io.factry.historian.proto.Statistics statistics) {
+        logger.debug("Sending CreateStatistics");
+        channelLock.readLock().lock();
+        try {
+            blockingStub
+                    .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                    .createStatistics(statistics);
+        } finally {
+            channelLock.readLock().unlock();
+        }
+    }
+
     public void updateCollectorState(Struct state) {
         logger.debug("Sending UpdateCollectorState");
         channelLock.readLock().lock();

@@ -88,6 +88,9 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
     /** The profile status, from the connection check (on the scheduler) and the writes. */
     private final WriteHealth writeHealth;
     private static final long STATUS_CHECK_MS = ModuleProperties.getStatusCacheMs();
+    private final CollectorStatistics statistics;
+    /** For tests. */
+    long statisticsIntervalMs = ModuleProperties.getStatisticsIntervalSeconds() * 1000;
 
     public FactryHistoryProvider(GatewayContext context, String historianName, FactryHistorianSettings settings) {
         super(context, historianName);
@@ -104,6 +107,7 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
         }
         this.activeToken = token;
         this.metrics = new HistorianMetrics();
+        this.statistics = new CollectorStatistics(historianName, metrics);
         this.writeHealth = new WriteHealth(historianName);
         writeHealth.connection(settings.usesTls(), settings.usesFactryCertificate());
 
@@ -211,6 +215,10 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
         scheduledExecutor.scheduleWithFixedDelay(
                 this::sendHealthUpdate, 0, 30, TimeUnit.SECONDS);
 
+        // What Factry's own collectors report too: points sent, the backlog, uptime
+        scheduledExecutor.scheduleWithFixedDelay(
+                this::reportStatistics, statisticsIntervalMs, statisticsIntervalMs, TimeUnit.MILLISECONDS);
+
         // Check the connection and pause or resume the S&F sink on a schedule. getStatus() is
         // only called when someone opens the gateway UI, so it cannot be what resumes forwarding.
         scheduledExecutor.scheduleWithFixedDelay(
@@ -282,6 +290,7 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
     public boolean handleNameChange(String newName) {
         logger.info("Historian name changed: {} -> {}", historianName, newName);
         writeHealth.rename(newName);
+        statistics.rename(newName);
         reportEngineLeftBehind(context.getStoreAndForwardManager(),
                 sfEngineName != null ? sfEngineName : historianName, newName);
         // Ignition 8.3.8 and newer call only this on a save that renames, so apply settings
@@ -435,6 +444,9 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
         // Judge and log refusals of writes afresh; before the refresh, which can throw.
         storageEngine.clearRefusals();
         writeHealth.clearWrites();
+        if (previous == null || !previous.collectorUUID().equals(next.collectorUUID())) {
+            statistics.startOver();
+        }
 
         // Update settings references in the engines
         queryEngine.updateSettings(newSettings);
@@ -813,6 +825,17 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
             grpcClient.updateHealth(updates);
         } catch (Exception e) {
             logger.warn("Failed to send health update: " + e.getMessage());
+        }
+    }
+
+    private void reportStatistics() {
+        try {
+            statistics.report(grpcClient,
+                    context.getStoreAndForwardManager().getEngineInformation(sfEngineName, false),
+                    context.getSystemManager().getDataDir());
+        } catch (Exception e) {
+            // An exception would cancel the scheduled task.
+            logger.debug("Could not report the collector statistics", e);
         }
     }
 
