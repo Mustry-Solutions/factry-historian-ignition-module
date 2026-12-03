@@ -144,6 +144,7 @@ The single point of contact with Factry. Wraps a gRPC `ManagedChannel` and expos
 - **Auth headers**: every call includes `collectoruuid` + `authorization: Bearer <token>` metadata
 - **Read/write lock**: prevents race conditions during `reconfigure()` — old channel is shut down and replaced atomically
 - **Reconfiguration**: `handleSettingsChange()` calls `reconfigure()` to swap the channel without restarting the module
+- **Token stays out of the log**: Netty's frame logger `io.grpc.netty.shaded.io.grpc.netty.NettyClientHandler` writes every header at DEBUG, the token included. The client gives it its own INFO level before every call, so DEBUG on `io.grpc`, root or any level between does not reach it, also after a logback reload. That is why the Logs page shows INFO on this logger. Never set that exact logger to DEBUG on a production gateway.
 
 ### `MeasurementCache.java`
 
