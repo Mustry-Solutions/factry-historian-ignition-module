@@ -575,7 +575,7 @@ public class FactryQueryEngine extends AbstractQueryEngine {
             // framework commits the shared result set, it aborted the ENTIRE query. mapKeysToNodes()
             // populates the context from queryForHistoricalNodes() and calls onInitialize() for us.
             Map<AggregatedQueryKey, ? extends HistoricalNode> keyToNode =
-                    mapKeysToNodes(options, processor, AggregatedQueryKey::source);
+                    mapKeysToNodes(options, new CountAsNumber(processor), AggregatedQueryKey::source);
 
             // mapKeysToNodes only initializes the processor when it resolves at least one node.
             // If NOTHING resolved, the processor is not initialized, so calling
@@ -609,6 +609,12 @@ public class FactryQueryEngine extends AbstractQueryEngine {
                     if (dataType == DataType.String && !STRING_AGGREGATES.contains(aggName)) {
                         // Factry refuses every other aggregate of a string measurement.
                         logger.debug("Aggregate " + aggName + " is not supported for String tag: " + tagPath);
+                        processor.onKeyFailure(key, QualityCode.Bad_Unsupported);
+                        continue;
+                    }
+                    if (dataType == DataType.DateTime && !DATE_AGGREGATES.contains(aggName)) {
+                        // A sum or spread of dates is not a date; Count is the only number that fits.
+                        logger.debug("Aggregate " + aggName + " is not supported for DateTime tag: " + tagPath);
                         processor.onKeyFailure(key, QualityCode.Bad_Unsupported);
                         continue;
                     }
@@ -1744,6 +1750,14 @@ public class FactryQueryEngine extends AbstractQueryEngine {
      * measurement (checked live), so those read Bad_Unsupported, like a Sum of dates.
      */
     private static final Set<String> STRING_AGGREGATES = Set.of("LastValue", "Count");
+
+    /**
+     * The aggregates of a DateTime tag. Factry keeps dates as epoch milliseconds, so their
+     * minimum, maximum, last value and averages are dates too, and Count is a count. Sum, Range,
+     * Variance and StdDev of dates are not dates.
+     */
+    private static final Set<String> DATE_AGGREGATES = Set.of(
+            "Average", "SimpleAverage", "MinMax", "Minimum", "Maximum", "LastValue", "Count");
 
     static Object protoValueToJava(com.google.protobuf.Value value) {
         if (value == null) {
