@@ -16,6 +16,7 @@ import com.inductiveautomation.ignition.gateway.storeforward.engine.EngineInform
 import com.inductiveautomation.ignition.gateway.storeforward.quarantine.QuarantineInterface;
 import com.inductiveautomation.ignition.gateway.storeforward.quarantine.QuarantinedDataInfo;
 import com.inductiveautomation.ignition.gateway.storeforward.resource.StoreAndForwardEngineSettings;
+import io.grpc.Status;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
@@ -278,8 +279,8 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
             return true;
         } catch (Exception e) {
             logger.error("Failed to apply settings change", e);
-            // Reflect the failure immediately rather than waiting for the next check.
-            writeHealth.connectionChecked(false);
+            // No status to set: on false, Ignition removes this instance and starts a new one
+            // with the new settings, whose own connection check then says what is wrong.
             return false;
         }
     }
@@ -306,8 +307,9 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
      * settings changes so the gateway UI reflects the new state on its next poll.
      */
     private void refreshConnectionStatus() {
-        boolean connected = grpcClient.testConnection();
-        writeHealth.connectionChecked(connected);
+        Status check = grpcClient.checkConnection();
+        writeHealth.connectionChecked(check);
+        boolean connected = check.isOk();
         if (!connected) {
             // Factry may come back upgraded: read its version again before MigrateSettings.
             measurementCache.forgetFactryVersion();
@@ -317,7 +319,7 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
         // When Factry is back, re-initialize so forwarding resumes.
         if (dataSinkBridge != null) {
             if (connected && !dataSinkBridge.isAccepting()) {
-                logger.info("Factry connection restored, re-enabling S&F sink");
+                logger.info("Factry check passes, re-enabling S&F sink");
                 try {
                     java.lang.reflect.Method initMethod = dataSinkBridge.getClass().getSuperclass()
                             .getDeclaredMethod("initialize");
@@ -327,7 +329,7 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
                     logger.error("Failed to re-initialize S&F sink", e);
                 }
             } else if (!connected && dataSinkBridge.isAccepting()) {
-                logger.info("Factry connection lost, pausing S&F sink to buffer points");
+                logger.info("Factry check fails, pausing S&F sink to buffer points");
                 try {
                     java.lang.reflect.Method uninitMethod = dataSinkBridge.getClass().getSuperclass()
                             .getDeclaredMethod("uninitialize");
