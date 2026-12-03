@@ -51,6 +51,10 @@ final class FakeFactryServer extends HistorianGrpc.HistorianImplBase implements 
                 .addService(this).build().start();
     }
 
+    int port() {
+        return server.getPort();
+    }
+
     FactryGrpcClient client() {
         return new FactryGrpcClient(InetAddress.getLoopbackAddress().getHostAddress(), server.getPort(),
                 "collector", "token", false, false, null);
