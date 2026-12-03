@@ -520,6 +520,11 @@ public class FactryGrpcClient {
         return channel.isShutdown();
     }
 
+    /** Stub: gzip is not used yet. */
+    static boolean isGzipRejected(StatusRuntimeException e) {
+        return false;
+    }
+
     /** Whether {@code e} says Factry could not be reached in time: UNAVAILABLE or DEADLINE_EXCEEDED. */
     static boolean isConnectionError(Throwable e) {
         if (!(e instanceof StatusRuntimeException)) {
