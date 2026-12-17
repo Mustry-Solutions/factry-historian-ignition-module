@@ -94,6 +94,8 @@ class CollectorStatisticsTest {
     /** The rows Factry took, in order, and the collector header each one came with. */
     private final List<Statistics> rows = new CopyOnWriteArrayList<>();
     private final List<String> rowCollectors = new CopyOnWriteArrayList<>();
+    /** Every row the module tried to send, taken or not, in order. */
+    private final List<Statistics> tried = new CopyOnWriteArrayList<>();
     /** How long Factry takes to answer a CreateStatistics it takes. */
     private volatile long statisticsDelayMs;
     /** Runs inside every CreateStatistics call, before the answer. */
@@ -178,6 +180,7 @@ class CollectorStatisticsTest {
         @Override
         public void createStatistics(Statistics request, StreamObserver<CreateStatisticsReply> observer) {
             statisticsCalls.incrementAndGet();
+            tried.add(request);
             if (statisticsHang) {
                 return; // never answers; the client's deadline ends the call
             }
@@ -602,12 +605,18 @@ class CollectorStatisticsTest {
     @Test
     void aRowIsNotSentBeforeAnOlderOneThatFailed() throws Exception {
         statisticsStatus = NO_INTERNAL_DATABASE;
-        report(0, 0);
-        report(0, 0);
+        for (int i = 0; i < 3; i++) {
+            after(60);
+            report(0, 0);
+        }
+        statisticsStatus = Status.OK;
+        after(60);
         report(0, 0);
 
-        assertEquals(3, statisticsCalls.get(), "one try per run: the oldest row, not all of them");
-        assertTrue(rows.isEmpty());
+        assertEquals(List.of(60L, 60L, 60L, 60L, 120L, 180L, 240L),
+                tried.stream().map(r -> (Timestamps.toMillis(r.getTimestamp()) - START) / 1000).toList(),
+                "each run tries the oldest row first and stops at a failure");
+        assertEquals(4, rows.size());
     }
 
     /** Factry never takes them: the last 1440 rows are kept, a day at the default interval. The oldest go. */
