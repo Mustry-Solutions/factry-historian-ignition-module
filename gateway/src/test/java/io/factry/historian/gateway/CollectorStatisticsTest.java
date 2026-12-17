@@ -669,8 +669,7 @@ class CollectorStatisticsTest {
         report(0, 0);
         flush(good(3));
 
-        client.reconfigure(InetAddress.getLoopbackAddress().getHostAddress(), server.getPort(),
-                "another-collector-uuid", "token", false, false, null);
+        writeAs("another-collector-uuid");
         statisticsStatus = Status.OK;
         after(60);
         report(0, 0);
@@ -712,6 +711,31 @@ class CollectorStatisticsTest {
         report(0, 0);
 
         assertEquals(List.of(2L, 0L, 0L), rows.stream().map(Statistics::getCollectorPointsSent).toList());
+    }
+
+    /**
+     * A save to another collector and one back before the next run: the client writes as the
+     * first collector again, but the rows that wait and the counts of the interval are dropped as
+     * for any change. Some of those points went to the other collector.
+     */
+    @Test
+    void aChangeOfCollectorUndoneBeforeTheNextRunStillDropsTheRowsAndCounts() throws Exception {
+        statisticsStatus = NO_INTERNAL_DATABASE;
+        flush(good(1), good(2));
+        after(60);
+        report(0, 0);
+        flush(good(3));
+
+        writeAs("another-collector-uuid");
+        flush(good(4));
+        writeAs("collector-uuid");
+        statisticsStatus = Status.OK;
+        after(60);
+        report(0, 0);
+
+        assertEquals(List.of(0L), rows.stream().map(Statistics::getCollectorPointsSent).toList(),
+                "neither the row that waited nor the points of the interval, the other collector's among them");
+        assertEquals(List.of("collector-uuid"), rowCollectors);
     }
 
     // --- the profile ---
@@ -978,6 +1002,12 @@ class CollectorStatisticsTest {
 
     private void report(int pending, int quarantined) {
         statistics.report(client, Optional.of(engineInformation("factry-s", pending, quarantined)), DATA_DIR);
+    }
+
+    /** What a settings save does when it gives the client another collector's token. */
+    private void writeAs(String collector) {
+        client.reconfigure(InetAddress.getLoopbackAddress().getHostAddress(), server.getPort(),
+                collector, "token", false, false, null);
     }
 
     private void after(long seconds) {

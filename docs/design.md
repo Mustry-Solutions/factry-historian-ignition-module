@@ -522,7 +522,7 @@ Rows Factry did not take wait in memory, the last 1440 of them (a day at the def
 What is lost:
 
 - When the profile stops, the rows that wait and the counts since the last row (up to an interval). A profile stops on a gateway restart, a module update, disable and enable, and a settings save that restarts it.
-- When a save gives the profile another collector's token, the rows that wait and the counts of the interval the save falls in. They were the old collector's. A row is only sent while the client still writes as the collector the row was made for; the client checks that under the lock a reconfigure takes.
+- When a save gives the profile another collector's token, the rows that wait and the counts of the interval the save falls in. They were the old collector's. This holds too when another save gives the old token back before the next row: the client counts its changes of collector, and the next run sees them. A row is only sent while the client still writes as the collector the row was made for; the client checks that under the lock a reconfigure takes.
 - When the gateway cannot say what store and forward holds, that run makes no row. Its counts are in the next row.
 
 While the token's secret cannot be read the rows wait. They are kept when the same collector's token is read again.

@@ -59,8 +59,11 @@ final class CollectorStatistics {
     private volatile boolean stopped;
 
     private final Deque<Statistics> rows = new ArrayDeque<>();
-    /** The collector the waiting rows and the counts are for; null until the client has one. */
-    private String collector;
+    /**
+     * The collector the waiting rows and the counts are for, as the client's
+     * {@link FactryGrpcClient#getCollectorGeneration() generation}: 0 is its first one.
+     */
+    private long collector;
     /** The counters at the last row, to take each interval's share of them. */
     private long goodBefore;
     private long notGoodBefore;
@@ -157,14 +160,13 @@ final class CollectorStatistics {
     synchronized void report(FactryGrpcClient grpcClient, Optional<EngineInformation> engine, File dataDir) {
         long now = clock.getAsLong();
         long runStart = ticks.getAsLong();
-        String current = grpcClient.getCollectorUUID();
-        boolean known = current != null && !current.isBlank();
-        if (known && !current.equals(collector)) {
-            if (collector != null) {
-                startOver();
-            }
+        long current = grpcClient.getCollectorGeneration();
+        if (current != collector) {
+            startOver();
             collector = current;
         }
+        String uuid = grpcClient.getCollectorUUID();
+        boolean known = uuid != null && !uuid.isBlank();
 
         long good = metrics.getSentGoodPointCount();
         long notGood = metrics.getSentNotGoodPointCount();
