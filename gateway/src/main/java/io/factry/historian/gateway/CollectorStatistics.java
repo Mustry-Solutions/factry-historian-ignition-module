@@ -47,7 +47,11 @@ final class CollectorStatistics {
 
     /** The rows kept while Factry does not take them, a day's worth at one a minute. Then the oldest go. */
     static final int MAX_ROWS = 1440;
-    /** A run starts no new call after this long, and goes on at the next one. */
+    /**
+     * A run starts no new call after this long, and goes on at the next one. A call can also wait
+     * for the client's channel lock while a settings save holds it: up to the grace period plus
+     * the wait for the old channel to close.
+     */
     static final long RUN_BUDGET_MS = 5_000;
 
     private final HistorianMetrics metrics;
