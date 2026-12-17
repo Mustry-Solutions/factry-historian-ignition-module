@@ -115,6 +115,7 @@ class CollectorStatisticsTest {
     private volatile boolean engineInformationFails;
     /** The threads that asked for the backlog, and how often. */
     private final java.util.Set<String> backlogReadBy = java.util.concurrent.ConcurrentHashMap.newKeySet();
+    private final java.util.Set<Thread> backlogReaders = java.util.concurrent.ConcurrentHashMap.newKeySet();
     private final AtomicInteger backlogReads = new AtomicInteger();
 
     private static final Context.Key<String> COLLECTOR_HEADER = Context.key("collectoruuid");
@@ -931,6 +932,12 @@ class CollectorStatisticsTest {
         try (LogCapture log = new LogCapture(CollectorStatistics.class.getName(), Level.DEBUG)) {
             provider.shutdown();
             provider = null;
+            // Shutdown does not wait for the statistics thread, and a wrong line would come from there
+            assertFalse(backlogReaders.isEmpty());
+            for (Thread statisticsThread : backlogReaders) {
+                statisticsThread.join(10_000);
+                assertFalse(statisticsThread.isAlive(), "the statistics thread ends");
+            }
             logged = log.events();
         }
 
@@ -1106,6 +1113,7 @@ class CollectorStatisticsTest {
                         if (Boolean.FALSE.equals(args[1])) {
                             backlogReads.incrementAndGet();
                             backlogReadBy.add(Thread.currentThread().getName());
+                            backlogReaders.add(Thread.currentThread());
                             if (engineInformationFails) {
                                 throw new IllegalStateException("store and forward is not there");
                             }
