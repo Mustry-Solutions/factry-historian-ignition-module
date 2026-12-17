@@ -88,6 +88,14 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
     /** The profile status, from the connection check (on the scheduler) and the writes. */
     private final WriteHealth writeHealth;
     private static final long STATUS_CHECK_MS = ModuleProperties.getStatusCacheMs();
+    private final CollectorStatistics statistics;
+    /**
+     * Statistics go out on a thread of their own: catching up after an outage, or a Factry that is
+     * slow to take them, must not hold up the connection check and the other scheduled tasks.
+     */
+    private ScheduledExecutorService statisticsExecutor;
+    /** 0 for no reporting. Not final for tests. */
+    long statisticsIntervalMs = ModuleProperties.getStatisticsIntervalSeconds() * 1000;
 
     public FactryHistoryProvider(GatewayContext context, String historianName, FactryHistorianSettings settings) {
         super(context, historianName);
@@ -104,6 +112,7 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
         }
         this.activeToken = token;
         this.metrics = new HistorianMetrics();
+        this.statistics = new CollectorStatistics(historianName, metrics);
         this.writeHealth = new WriteHealth(historianName);
         writeHealth.connection(settings.usesTls(), settings.usesFactryCertificate());
 
@@ -211,6 +220,17 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
         scheduledExecutor.scheduleWithFixedDelay(
                 this::sendHealthUpdate, 0, 30, TimeUnit.SECONDS);
 
+        // What Factry's own collectors report too: points sent, the backlog, uptime
+        if (statisticsIntervalMs > 0) {
+            statisticsExecutor = Executors.newSingleThreadScheduledExecutor(r -> {
+                Thread t = new Thread(r, "factry-historian-statistics");
+                t.setDaemon(true);
+                return t;
+            });
+            statisticsExecutor.scheduleWithFixedDelay(
+                    this::reportStatistics, statisticsIntervalMs, statisticsIntervalMs, TimeUnit.MILLISECONDS);
+        }
+
         // Check the connection and pause or resume the S&F sink on a schedule. getStatus() is
         // only called when someone opens the gateway UI, so it cannot be what resumes forwarding.
         scheduledExecutor.scheduleWithFixedDelay(
@@ -229,6 +249,12 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
         logger.info("Factry Historian - Shutting Down");
         logger.debug("Name: {}", historianName);
 
+        // First, so the call that shutdownNow() cuts off is not logged as a refusal by Factry.
+        statistics.shutdown();
+        if (statisticsExecutor != null) {
+            statisticsExecutor.shutdownNow();
+            statisticsExecutor = null;
+        }
         if (scheduledExecutor != null) {
             scheduledExecutor.shutdownNow();
             // A check inside connect() could otherwise build a channel after the client's shutdown.
@@ -282,6 +308,7 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
     public boolean handleNameChange(String newName) {
         logger.info("Historian name changed: {} -> {}", historianName, newName);
         writeHealth.rename(newName);
+        statistics.rename(newName);
         reportEngineLeftBehind(context.getStoreAndForwardManager(),
                 sfEngineName != null ? sfEngineName : historianName, newName);
         // Ignition 8.3.8 and newer call only this on a save that renames, so apply settings
@@ -813,6 +840,17 @@ public class FactryHistoryProvider extends AbstractHistorian<FactryHistorianSett
             grpcClient.updateHealth(updates);
         } catch (Exception e) {
             logger.warn("Failed to send health update: " + e.getMessage());
+        }
+    }
+
+    private void reportStatistics() {
+        try {
+            statistics.report(grpcClient,
+                    context.getStoreAndForwardManager().getEngineInformation(sfEngineName, false),
+                    context.getSystemManager().getDataDir());
+        } catch (Exception e) {
+            // An exception would cancel the scheduled task. No row this time; its counts go in the next one.
+            logger.debug("Could not report the collector statistics", e);
         }
     }
 

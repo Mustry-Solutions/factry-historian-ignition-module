@@ -105,6 +105,14 @@ public class FactryGrpcClient {
     private volatile boolean connected = true;
     private final AtomicBoolean writeGzip = new AtomicBoolean(WRITE_GZIP);
     private volatile String collectorUUID;
+    /** The last collector the client wrote as; kept while the token cannot be read. */
+    private String lastCollectorUUID;
+    /**
+     * Goes up each time the client writes as another collector, set with {@link #collectorUUID}.
+     * A save to another collector and one back leave the UUID as it was, but not this. No
+     * collector, while the token cannot be read, is not another one.
+     */
+    private volatile long collectorGeneration;
     /** The CA of Factry's built-in certificate; another one in tests. */
     private final List<X509Certificate> factryCa;
 
@@ -425,6 +433,31 @@ public class FactryGrpcClient {
         }
     }
 
+    /**
+     * Sends a statistics row made for the collector of {@code generation}, if the client has not
+     * changed collector since and has one now. A settings save can point the client at another one
+     * at any moment; the check holds the lock a reconfigure takes, so a row never goes out under
+     * another collector's name.
+     *
+     * @param generation {@link #getCollectorGeneration()} when the row was made
+     * @return false, and nothing sent, when the client changed collector since or has none
+     */
+    public boolean createStatistics(long generation, io.factry.historian.proto.Statistics statistics) {
+        logger.debug("Sending CreateStatistics");
+        channelLock.readLock().lock();
+        try {
+            if (generation != collectorGeneration || collectorUUID == null || collectorUUID.isBlank()) {
+                return false;
+            }
+            blockingStub
+                    .withDeadlineAfter(CALL_DEADLINE_SECONDS, TimeUnit.SECONDS)
+                    .createStatistics(statistics);
+            return true;
+        } finally {
+            channelLock.readLock().unlock();
+        }
+    }
+
     public void updateCollectorState(Struct state) {
         logger.debug("Sending UpdateCollectorState");
         channelLock.readLock().lock();
@@ -555,6 +588,12 @@ public class FactryGrpcClient {
         }
         this.channel = builder.build();
 
+        if (collectorUUID != null && !collectorUUID.isBlank()) {
+            if (lastCollectorUUID != null && !lastCollectorUUID.equals(collectorUUID)) {
+                collectorGeneration++;
+            }
+            lastCollectorUUID = collectorUUID;
+        }
         this.collectorUUID = collectorUUID;
         this.restTarget = new RestTarget(host, token, useTls, trust);
         Metadata headers = new Metadata();
@@ -811,6 +850,11 @@ public class FactryGrpcClient {
     /** The collector this client writes as: Factry only stores points for this collector's measurements. */
     public String getCollectorUUID() {
         return collectorUUID;
+    }
+
+    /** Goes up each time the client writes as another collector; 0 for the first one. */
+    public long getCollectorGeneration() {
+        return collectorGeneration;
     }
 
     /** Whether {@code e} says Factry could not be reached in time: UNAVAILABLE or DEADLINE_EXCEEDED. */

@@ -241,6 +241,8 @@ class PointWriter {
         try {
             grpcClient.createPoints(message);
             writeHealth.writeAccepted();
+            int good = (int) part.stream().filter(p -> "Good".equals(p.getStatus())).count();
+            metrics.recordSent(good, part.size() - good);
         } catch (StatusRuntimeException e) {
             if (!isTooLarge(e)) {
                 throw e;
@@ -267,6 +269,7 @@ class PointWriter {
             grpcClient.createPoints(Points.newBuilder()
                     .addPoints(point.toBuilder().clearValue().setStatus("Bad")).build());
             writeHealth.writeAccepted();
+            metrics.recordSent(0, 1);
         }
     }
 

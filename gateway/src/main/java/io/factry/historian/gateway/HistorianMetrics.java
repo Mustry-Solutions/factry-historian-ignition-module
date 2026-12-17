@@ -17,6 +17,13 @@ public class HistorianMetrics {
     private final AtomicLong discardedPointCount = new AtomicLong();
     /** Points dropped because their measurement is Paused in Factry. */
     private final AtomicLong pausedDroppedPointCount = new AtomicLong();
+    /**
+     * Points in the CreatePoints calls Factry answered OK, by the status they were sent with: Good,
+     * or another one. Counted per call, so a flush that fails halfway still counts what Factry took,
+     * and counts it again when store and forward sends the whole flush once more.
+     */
+    private final AtomicLong sentGoodPointCount = new AtomicLong();
+    private final AtomicLong sentNotGoodPointCount = new AtomicLong();
 
     // Raw query metrics
     private final AtomicLong rawQueryCount = new AtomicLong();
@@ -32,6 +39,11 @@ public class HistorianMetrics {
         storeCount.incrementAndGet();
         storePointCount.addAndGet(points);
         storeTotalMs.addAndGet(elapsedMs);
+    }
+
+    public void recordSent(int good, int notGood) {
+        sentGoodPointCount.addAndGet(good);
+        sentNotGoodPointCount.addAndGet(notGood);
     }
 
     public void recordStoreError() {
@@ -65,6 +77,8 @@ public class HistorianMetrics {
         storeErrorCount.set(0);
         discardedPointCount.set(0);
         pausedDroppedPointCount.set(0);
+        sentGoodPointCount.set(0);
+        sentNotGoodPointCount.set(0);
         rawQueryCount.set(0);
         rawQueryRowCount.set(0);
         rawQueryTotalMs.set(0);
@@ -79,6 +93,8 @@ public class HistorianMetrics {
     public long getStoreErrorCount() { return storeErrorCount.get(); }
     public long getDiscardedPointCount() { return discardedPointCount.get(); }
     public long getPausedDroppedPointCount() { return pausedDroppedPointCount.get(); }
+    public long getSentGoodPointCount() { return sentGoodPointCount.get(); }
+    public long getSentNotGoodPointCount() { return sentNotGoodPointCount.get(); }
     public long getRawQueryCount() { return rawQueryCount.get(); }
     public long getRawQueryRowCount() { return rawQueryRowCount.get(); }
     public long getRawQueryTotalMs() { return rawQueryTotalMs.get(); }
