@@ -738,6 +738,43 @@ class CollectorStatisticsTest {
         assertEquals(List.of("collector-uuid"), rowCollectors);
     }
 
+    /** Another collector's first refusal is said at WARN, also when the old collector's was. */
+    @Test
+    void anotherCollectorsFirstRefusalIsAWarning() throws Exception {
+        statisticsStatus = NO_INTERNAL_DATABASE;
+        List<ILoggingEvent> logged;
+        try (LogCapture log = new LogCapture(CollectorStatistics.class.getName(), Level.INFO)) {
+            after(60);
+            report(0, 0);
+            writeAs("another-collector-uuid");
+            after(60);
+            report(0, 0);
+            logged = log.events();
+        }
+
+        assertEquals(List.of(Level.WARN, Level.WARN), logged.stream().map(ILoggingEvent::getLevel).toList(),
+                logged.toString());
+    }
+
+    /** "Factry takes the collector statistics again" only follows a refusal by the same collector. */
+    @Test
+    void anotherCollectorsRowsTakenAfterTheOldOnesWereRefusedAreNotTakenAgain() throws Exception {
+        statisticsStatus = NO_INTERNAL_DATABASE;
+        after(60);
+        report(0, 0);
+        writeAs("another-collector-uuid");
+        statisticsStatus = Status.OK;
+        List<ILoggingEvent> logged;
+        try (LogCapture log = new LogCapture(CollectorStatistics.class.getName(), Level.INFO)) {
+            after(60);
+            report(0, 0);
+            logged = log.events();
+        }
+
+        assertEquals(1, rows.size());
+        assertTrue(logged.isEmpty(), logged.toString());
+    }
+
     // --- the profile ---
 
     /**

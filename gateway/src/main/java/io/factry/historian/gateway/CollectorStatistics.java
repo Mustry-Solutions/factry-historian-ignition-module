@@ -228,5 +228,7 @@ final class CollectorStatistics {
         rows.clear();
         goodBefore = metrics.getSentGoodPointCount();
         notGoodBefore = metrics.getSentNotGoodPointCount();
+        // Another collector: warn at its first refusal, and say no "again" when Factry takes its first row
+        refused = false;
     }
 }
